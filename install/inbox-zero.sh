@@ -4,7 +4,7 @@
 # https://github.com/elie222/inbox-zero
 #
 # Usage (Einzeiler):
-#   bash -c "$(wget -qLO - https://raw.githubusercontent.com/COMMUNITY-REPO/main/install/inbox-zero.sh)"
+#   bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main/install/inbox-zero.sh)"
 #
 # Optionale Umgebungsvariablen (vor dem Einzeiler exportieren oder inline):
 #   CT_ID=100        # Container-ID (Standard: nächste freie)
@@ -32,8 +32,8 @@ set -euo pipefail
 
 # shellcheck disable=SC2034
 APP="inbox-zero"
-REPO_RAW_BASE="https://raw.githubusercontent.com/COMMUNITY-REPO/main"
-# Wird zur Laufzeit durch sed ersetzt, wenn ins Repo gepusht wird:
+REPO_RAW_BASE="https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main"
+# Wird zur Laufzeit durch sed ersetzt, falls Repo umbenannt wird
 # REPO_RAW_BASE="https://raw.githubusercontent.com/HatchetMan111/InboxZero-Proxmox/main"
 
 # shellcheck disable=SC2034

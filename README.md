@@ -20,10 +20,8 @@ Installiert einen vollständigen, produktionsfertigen LXC-Container mit:
 
 ```bash
 # Auf dem Proxmox-Host als root ausführen:
-bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZero-Proxmox/main/install/inbox-zero.sh)"
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main/install/inbox-zero.sh)"
 ```
-
-> **Hinweis:** Ersetze `HatchetMan111/InboxZero-Proxmox` durch dein tatsächliches GitHub-Repo nach dem Push.
 
 ### Mit Optionen (Umgebungsvariablen vor dem Einzeiler exportieren):
 
@@ -31,7 +29,7 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZero
 # Eigene CT-ID, mehr Ressourcen, eigenes Passwort, SSH-Key
 CT_ID=150 CORES=4 MEMORY=4096 DISK=16 PASSWORD='meinSicheresPW123' \
 SSH_KEY='ssh-ed25519 AAAAC3... user@host' \
-bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZero-Proxmox/main/install/inbox-zero.sh)"
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main/install/inbox-zero.sh)"
 ```
 
 | Variable | Default | Beschreibung |
@@ -114,7 +112,7 @@ pct exec <CT_ID> -- systemctl restart inbox-zero
 ### Update
 ```bash
 # Einzeiler (zieht neueste Version vom GitHub-Repo)
-bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZero-Proxmox/main/install/inbox-zero.sh)" CT_ID=<DEINE_CT_ID>
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main/install/inbox-zero.sh)" CT_ID=<DEINE_CT_ID>
 
 # Oder manuell im CT:
 pct exec <CT_ID> -- cd /opt/inbox-zero && git pull && systemctl restart inbox-zero
