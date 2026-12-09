@@ -560,8 +560,11 @@ EOF"
 # ENTRYPOINT
 # ═══════════════════════════════════════════════════════════════════════
 
-# Nur ausführen wenn Script direkt aufgerufen wird (nicht gesourced)
-if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+# Erkennung: direkt ausgeführt (./script.sh) ODER via bash -c "$(wget ...)"
+# Bei bash -c ist BASH_SOURCE leer (#BASH_SOURCE=0), $0="bash"
+# Bei source ./script.sh ist #BASH_SOURCE > 1
+# Wir führen main aus, wenn NICHT gesourced wird
+if [[ "${#BASH_SOURCE[@]}" -eq 0 ]] || [[ "${#BASH_SOURCE[@]}" -eq 1 && "${BASH_SOURCE[0]}" == "${0}" ]]; then
   # Root-Check
   if [[ $EUID -ne 0 ]]; then
     die "Bitte als root ausführen (sudo/bash auf Proxmox-Host)"
