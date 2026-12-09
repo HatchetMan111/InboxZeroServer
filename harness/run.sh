@@ -74,7 +74,7 @@ test_variables() {
   [[ "${out}" == *"PORT=80"* ]]                    && ok "PORT=80"                   || fail "PORT falsch"
   [[ "${out}" == *"APP_PORT=3000"* ]]              && ok "APP_PORT=3000"             || fail "APP_PORT falsch"
   [[ "${out}" == *"UPDATE=0"* ]]                   && ok "UPDATE=0"                  || fail "UPDATE falsch"
-  [[ "${out}" == *"APP_VERSION=1.2.0"* ]]          && ok "APP_VERSION=1.2.0"          || fail "APP_VERSION falsch"
+  [[ "${out}" == *"APP_VERSION=1.2.1"* ]]          && ok "APP_VERSION=1.2.1"          || fail "APP_VERSION falsch"
   [[ "${out}" == *"HOST_ARCH=amd64"* || "${out}" == *"HOST_ARCH=arm64"* ]] && ok "HOST_ARCH erkannt" || fail "HOST_ARCH fehlt"
   [[ "${out}" == *"HatchetMan111/InboxZeroServer"* ]] && ok "REPO_RAW_BASE korrekt"   || fail "REPO_RAW_BASE falsch"
 }
@@ -175,6 +175,14 @@ test_regression_bugs() {
   assert_has   "BUG11: do_update schreibt Compose neu"     'write_compose_file'
   if grep -qE '^GOOGLE_CLIENT_ID=$' "${INSTALL_SCRIPT}"; then fail "BUG11: GOOGLE_CLIENT_ID wieder leer im Template"; else ok "BUG11: kein leeres GOOGLE_CLIENT_ID im Template"; fi
   if grep -qE '^DEFAULT_LLMS=' "${INSTALL_SCRIPT}"; then ok "BUG11: DEFAULT_LLMS aktiv vorbelegt"; else fail "BUG11: DEFAULT_LLMS fehlt"; fi
+
+  # BUG 12: UPDATE=1 wurde gegen einen FREMDEN CT (ods, ID 112) ausgefuehrt
+  assert_has   "BUG12: Identitaets-Guard in do_update"        'KEIN Inbox-Zero-CT'
+  assert_has   "BUG12: Hostname-Abgleich"                    'ct_seen_hostname'
+  assert_has   "BUG12: Compose-Projektname-Abgleich"         'grep -q "^name: inbox-zero"'
+  assert_has   "BUG12: Abbruch vor jeder Veraenderung"       'es wurde nichts veraendert'
+  assert_has   "BUG12: Compose-Existenz ist Pflicht"         'docker-compose.yml fehlt in CT'
+  assert_hasnt "BUG12: kein warn+skip mehr bei fehlendem Compose" 'ueberspringe Compose-Neuschreiben'
 }
 
 test_ct_creation() {

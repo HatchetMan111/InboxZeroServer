@@ -37,7 +37,7 @@ set -euo pipefail
 
 # shellcheck disable=SC2034
 APP="inbox-zero"
-APP_VERSION="1.2.0"
+APP_VERSION="1.2.1"
 REPO_RAW_BASE="https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main"
 
 # Host-/Template-Architektur erkennen (amd64 ist Standard, arm64 zukunftssicher)
@@ -402,6 +402,22 @@ do_update() {
   log "═══════════════════════════════════════════"
 
   pct status "${CT_ID}" >/dev/null 2>&1 || die "CT ${CT_ID} existiert nicht."
+
+  # ── IDENTITAETS-GUARD: Niemals fremde CTs anfassen! ─────────────────
+  # Hintergrund: CT 112 war ein fremder "ods"-Container — UPDATE=1 darf dort
+  # nichts veraendern. Identitaet = Hostname == CT_HOSTNAME oder Compose-Projektname.
+  local ct_seen_hostname="" is_inbox_ct=0
+  ct_seen_hostname=$(pct exec "${CT_ID}" -- hostname 2>/dev/null | tail -1)
+  log "CT ${CT_ID} Hostname: '${ct_seen_hostname:-unbekannt}' (erwartet: '${CT_HOSTNAME}')"
+  [[ "${ct_seen_hostname}" == "${CT_HOSTNAME}" ]] && is_inbox_ct=1
+  if pct exec "${CT_ID}" -- grep -q "^name: inbox-zero" "${COMPOSE_FILE}" >/dev/null 2>&1; then
+    is_inbox_ct=1
+  fi
+  if [[ "${is_inbox_ct}" -ne 1 ]]; then
+    die "CT ${CT_ID} ('${ct_seen_hostname}') ist KEIN Inbox-Zero-CT — weder Hostname '${CT_HOSTNAME}' noch Compose-Projekt 'inbox-zero' gefunden. ABBRUCH, es wurde nichts veraendert. Fuer eine Neuinstallation den Einzeiler OHNE UPDATE=1 ausfuehren (die naechste freie CT-ID wird automatisch gewaehlt)."
+  fi
+  ok "Identitaet bestaetigt: CT ${CT_ID} ist ein Inbox-Zero-CT"
+
   verify_ct_started
 
   # Reparatur: Compose neu schreiben + Pflicht-Env-Variablen heilen
@@ -411,16 +427,12 @@ do_update() {
   [[ -n "${upd_ip}" ]] || die "CT ${CT_ID}: keine IPv4-Adresse ermittelt — bitte Base-URL manuell in ${ENV_FILE} setzen"
   upd_base="http://${upd_ip}"
   [[ "${PORT}" != "80" ]] && upd_base="http://${upd_ip}:${PORT}"
-  if pct exec "${CT_ID}" -- test -f "${COMPOSE_FILE}" >/dev/null 2>&1; then
-    write_compose_file
-  else
-    warn "Keine bestehende docker-compose.yml gefunden — ueberspringe Compose-Neuschreiben"
-  fi
-  if pct exec "${CT_ID}" -- test -f "${ENV_FILE}" >/dev/null 2>&1; then
-    ensure_env_defaults "${upd_base}"
-  else
-    warn "Keine bestehende .env gefunden — ueberspringe Env-Reparatur (bitte manuell pruefen)"
-  fi
+  pct exec "${CT_ID}" -- test -f "${COMPOSE_FILE}" >/dev/null 2>&1 \
+    || die "docker-compose.yml fehlt in CT ${CT_ID} (${COMPOSE_FILE}) — Zustand unbekannt. Bitte CT pruefen oder frisch installieren."
+  write_compose_file
+  pct exec "${CT_ID}" -- test -f "${ENV_FILE}" >/dev/null 2>&1 \
+    || die ".env fehlt in CT ${CT_ID} (${ENV_FILE}) — bitte pruefen oder frisch installieren."
+  ensure_env_defaults "${upd_base}"
 
   run_in_ct "docker compose -f ${COMPOSE_FILE} pull"
   run_in_ct "systemctl restart ${SERVICE_NAME}"
