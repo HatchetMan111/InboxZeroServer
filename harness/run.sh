@@ -74,7 +74,7 @@ test_variables() {
   [[ "${out}" == *"PORT=80"* ]]                    && ok "PORT=80"                   || fail "PORT falsch"
   [[ "${out}" == *"APP_PORT=3000"* ]]              && ok "APP_PORT=3000"             || fail "APP_PORT falsch"
   [[ "${out}" == *"UPDATE=0"* ]]                   && ok "UPDATE=0"                  || fail "UPDATE falsch"
-  [[ "${out}" == *"APP_VERSION=1.1.0"* ]]          && ok "APP_VERSION=1.1.0"          || fail "APP_VERSION falsch"
+  [[ "${out}" == *"APP_VERSION=1.1.1"* ]]          && ok "APP_VERSION=1.1.1"          || fail "APP_VERSION falsch"
   [[ "${out}" == *"HOST_ARCH=amd64"* || "${out}" == *"HOST_ARCH=arm64"* ]] && ok "HOST_ARCH erkannt" || fail "HOST_ARCH fehlt"
   [[ "${out}" == *"HatchetMan111/InboxZeroServer"* ]] && ok "REPO_RAW_BASE korrekt"   || fail "REPO_RAW_BASE falsch"
 }
@@ -155,6 +155,14 @@ test_regression_bugs() {
   assert_hasnt "BUG9: kein hardcodiertes _amd64 im Template-Pfad" '_amd64\\.tar'
   assert_has   "BUG9: HOST_ARCH-Erkennung"                  'HOST_ARCH="amd64"'
   assert_has   "BUG9: Debian 12 bevorzugt"                  "'debian-12-standard' 'debian-13-standard'"
+
+  # BUG 10: Logs innerhalb von detect_template() im $(...)-Capture gelandet
+  # -> ostemplate enthielt Logtext (>255 Zeichen, pct create abgelehnt)
+  assert_has   "BUG10: Template-Listen-Log auf stderr"      'aktualisiere Template-Liste..." >&2'
+  assert_has   "BUG10: pveam download auf stderr"           'pveam download "${tstor}" "${name}" >&2'
+  assert_has   "BUG10: Template-Capture mit tail -1"        'template=$(detect_template "${tpl_storage}" | tail -1)'
+  assert_has   "BUG10: Template-Basename-Guard"             'template="$(basename "${template}")"'
+  assert_hasnt "BUG10: kein ungeschuetzter Template-Capture" 'template=$(detect_template "${tpl_storage}")'
 }
 
 test_ct_creation() {

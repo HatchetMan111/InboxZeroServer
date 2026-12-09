@@ -37,7 +37,7 @@ set -euo pipefail
 
 # shellcheck disable=SC2034
 APP="inbox-zero"
-APP_VERSION="1.1.0"
+APP_VERSION="1.1.1"
 REPO_RAW_BASE="https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main"
 
 # Host-/Template-Architektur erkennen (amd64 ist Standard, arm64 zukunftssicher)
@@ -136,7 +136,8 @@ detect_template() {
   done
 
   if [[ -z "${name}" ]]; then
-    log "Kein Debian-Template (${HOST_ARCH}) vorhanden — aktualisiere Template-Liste..."
+    # WICHTIG: Alles außer dem finalen echo muss auf stderr — stdout wird von $(...) eingefangen!
+    log "Kein Debian-Template (${HOST_ARCH}) vorhanden — aktualisiere Template-Liste..." >&2
     pveam update >/dev/null 2>&1 || true
     for pat in 'debian-12-standard' 'debian-13-standard'; do
       name=$(pveam available --section system 2>/dev/null \
@@ -145,8 +146,8 @@ detect_template() {
       [[ -n "${name}" ]] && break
     done
     [[ -z "${name}" ]] && die "Kein Debian-Template für Architektur ${HOST_ARCH} gefunden. Prüfen: pveam available --section system | grep debian"
-    log "Lade Template herunter: ${name}"
-    pveam download "${tstor}" "${name}" || die "pveam download fehlgeschlagen für ${name} (Storage: ${tstor})"
+    log "Lade Template herunter: ${name}" >&2
+    pveam download "${tstor}" "${name}" >&2 || die "pveam download fehlgeschlagen für ${name} (Storage: ${tstor})"
   fi
   echo "${name}"
 }
@@ -313,10 +314,14 @@ main() {
 
   # ── Storages & Template erkennen ───────────────────────────────────
   local ct_storage tpl_storage template
-  ct_storage=$(detect_ct_storage)
-  tpl_storage=$(detect_template_storage)
+  ct_storage=$(detect_ct_storage | tail -1)
+  tpl_storage=$(detect_template_storage | tail -1)
   log "CT-Storage: ${ct_storage} | Template-Storage: ${tpl_storage}"
-  template=$(detect_template "${tpl_storage}")
+  template=$(detect_template "${tpl_storage}" | tail -1)
+  # Defensiv: nur der reine Dateiname darf hier landen (kein Log-Text!)
+  template="$(basename "${template}")"
+  [[ "${template}" =~ ^debian-[0-9]+-standard_.+\.tar\.(zst|gz)$ ]] \
+    || die "Unerwarteter Template-Name erkannt: '${template}' (Länge: ${#template}) — bitte Template-Storage prüfen: pveam list ${tpl_storage}"
   ok "Template: ${template}"
 
   # ── CT erstellen ───────────────────────────────────────────────────
