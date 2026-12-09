@@ -4,6 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![ShellCheck](https://img.shields.io/badge/ShellCheck-passing-brightgreen)](https://www.shellcheck.net/)
 [![Harness](https://img.shields.io/badge/Harness-100%25_passing-brightgreen)](harness/run.sh)
+[![Version](https://img.shields.io/badge/Installer-v1.1.0-blue)](install/inbox-zero.sh)
 
 > **Community-Scripts-konformer Einzeiler-Installer** für [Inbox Zero](https://github.com/elie222/inbox-zero) (elie222/inbox-zero) als Docker-in-LXC auf Proxmox VE.
 
@@ -34,9 +35,12 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZero
 
 | Variable | Default | Beschreibung |
 |----------|---------|--------------|
-| `CT_ID` | nächste freie | Container-ID (100–999) |
-| `HOSTNAME` | `inbox-zero` | Hostname im CT |
-| `STORAGE` | `local-lvm` | Storage-Pool (bevorzugt Thin-Pool) |
+| `CT_ID` | nächste freie | Container-ID (≥ 100) |
+| `CT_HOSTNAME` | `inbox-zero` | Hostname im CT (**nicht** `HOSTNAME` — das ist die Bash-Variable!) |
+| `STORAGE` | automatisch | CT-Storage (leer = Thin-Pool `lvmthin` wird bevorzugt, sonst erstes `rootdir`-Storage) |
+| `TEMPLATE_STORAGE` | automatisch | Template-Storage (leer = erstes `vztmpl`-Storage) |
+| `BRIDGE` | `vmbr0` | Netzwerk-Bridge |
+| `UPDATE` | `0` | `1` = nur Images aktualisieren + Neustart (mit `CT_ID` setzen!) |
 | `CORES` | `2` | vCPU-Kerne |
 | `MEMORY` | `2048` | RAM in MB |
 | `DISK` | `8` | Disk in GB |
@@ -53,13 +57,15 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZero
 Der Installer gibt am Ende die CT-IP aus (z. B. `10.120.1.42`). Dann:
 
 ```bash
-# 1. OAuth-Credentials eintragen (Google und/oder Microsoft)
+# 1. OAuth- UND KI-Credentials eintragen (Google/Microsoft + LLM-Key)
 pct exec <CT_ID> -- nano /opt/inbox-zero/.env
 # Trage ein:
-# GOOGLE_CLIENT_ID=...
+# GOOGLE_CLIENT_ID=...            (oder Microsoft)
 # GOOGLE_CLIENT_SECRET=...
 # MICROSOFT_CLIENT_ID=...
 # MICROSOFT_CLIENT_SECRET=...
+# LLM_API_KEY=...                 (Pflicht für KI-Features, z. B. OpenRouter)
+# DEFAULT_LLMS=openrouter:anthropic/claude-sonnet-4.5
 
 # 2. Service neu starten
 pct exec <CT_ID> -- systemctl restart inbox-zero
@@ -100,10 +106,10 @@ pct exec <CT_ID> -- systemctl restart inbox-zero
 └─────────────────────────────────────────────────────────────┘
 ```
 
-- **Base:** Debian 12 (bookworm) Standard Template
+- **Base:** Debian 12 Standard Template (automatisch erkannt, Architektur passt zum Host, Fallback Debian 13)
 - **Docker:** Offizielles Docker Repo (CE + Compose Plugin)
-- **Node.js:** 24.x via NodeSource (für CLI-Tools)
-- **Storage:** Thin-Pool `local-lvm` (Standard, kein dir-Storage auf Host-Root)
+- **Storage:** Automatisch erkannt — Thin-Pool (`lvmthin`) wird bevorzugt
+- **Ports:** App läuft nur auf `127.0.0.1:3000` im CT, nginx proxyt von `:80`
 
 ---
 
@@ -111,11 +117,12 @@ pct exec <CT_ID> -- systemctl restart inbox-zero
 
 ### Update
 ```bash
-# Einzeiler (zieht neueste Version vom GitHub-Repo)
-bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main/install/inbox-zero.sh)" CT_ID=<DEINE_CT_ID>
+# Einzeiler im UPDATE-Modus (Variablen VOR dem Befehl setzen!)
+UPDATE=1 CT_ID=<DEINE_CT_ID> bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main/install/inbox-zero.sh)"
 
 # Oder manuell im CT:
-pct exec <CT_ID> -- cd /opt/inbox-zero && git pull && systemctl restart inbox-zero
+pct exec <CT_ID> -- bash -c 'cd /opt/inbox-zero && docker compose pull'
+pct exec <CT_ID> -- systemctl restart inbox-zero
 ```
 
 ### Logs ansehen
@@ -132,12 +139,12 @@ pct exec <CT_ID> -- journalctl -u nginx -f
 
 ### Backup / Restore
 ```bash
-# Datenbank-Dump
-pct exec <CT_ID> -- cd /opt/inbox-zero && docker compose exec -T postgres pg_dump -U postgres inbox_zero > backup.sql
+# Datenbank-Dump (Service heißt 'db', Datenbank 'inboxzero')
+pct exec <CT_ID> -- bash -c 'cd /opt/inbox-zero && docker compose exec -T db pg_dump -U postgres inboxzero' > backup.sql
 
-# Volumes sichern (PostgreSQL + Redis Daten)
+# Volumes sichern (PostgreSQL + Redis Daten — Projektname 'inbox-zero')
 pct exec <CT_ID> -- tar czf /root/inbox-zero-volumes.tar.gz -C /var/lib/docker/volumes \
-  inbox-zero_postgres_data inbox-zero_redis_data
+  inbox-zero_database-data inbox-zero_redis-data
 ```
 
 ### Deinstallation
@@ -179,7 +186,8 @@ inbox-zero-proxmox/
 ├── systemd/
 │   └── inbox-zero.service     # systemd Unit (Referenz)
 ├── nginx/
-│   └── inbox-zero.conf        # nginx Config (Referenz)
+│   ├── inbox-zero.conf        # nginx Config (Referenz)
+│   └── 00-websocket-upgrade.conf  # WebSocket-Upgrade-Map (Referenz)
 ├── harness/
 │   └── run.sh                 # Test-Harness (Mock + Live)
 ├── .github/
@@ -213,7 +221,7 @@ Der Installer gibt **volle Fehlerketten** aus:
 
 Typische Fallen:
 1. **CT-ID existiert schon** → Andere ID wählen: `CT_ID=200 bash -c "..."`
-2. **Template nicht gefunden** → `pveam update && pveam download local debian-12-standard_12.7-1_amd64.tar.zst`
+2. **Template nicht gefunden** → Der Installer erkennt Templates automatisch (Architektur + neueste Version). Manuell prüfen: `pveam available --section system | grep debian` und `pvesm status --content vztmpl`
 3. **Docker Pull schlägt fehl** → Prüfen: `pct exec <CT_ID> -- docker pull ghcr.io/elie222/inbox-zero:latest`
 4. **Healthcheck Timeout** → Logs prüfen, evtl. `TimeoutStartSec` in systemd erhöhen
 
@@ -221,7 +229,7 @@ Typische Fallen:
 
 ## 📄 Lizenz
 
-MIT License – siehe [LICENSE](LICENSE).
+MIT License (Installer) – siehe [LICENSE](LICENSE). Die App selbst läuft unter AGPL-3.0 (Upstream).
 
 Upstream: [elie222/inbox-zero](https://github.com/elie222/inbox-zero) (AGPL-3.0)
 
@@ -231,4 +239,4 @@ Upstream: [elie222/inbox-zero](https://github.com/elie222/inbox-zero) (AGPL-3.0)
 
 - **Inbox Zero Team** – [elie222/inbox-zero](https://github.com/elie222/inbox-zero)
 - **Proxmox VE Community Scripts** – [community-scripts.github.io/ProxmoxVE](https://community-scripts.github.io/ProxmoxVE/) (Vorbild für Script-Struktur & Konventionen)
-- **Docker, nginx, PostgreSQL, Redis, Node.js** – Die Giants, auf deren Schultern wir stehen
+- **Docker, nginx, PostgreSQL, Redis** – Die Giants, auf deren Schultern wir stehen

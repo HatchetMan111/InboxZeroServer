@@ -5,417 +5,349 @@
 #   ./harness/run.sh --live       # Live-Test auf Proxmox-Host (braucht Root & pct)
 #   ./harness/run.sh --help       # Hilfe
 
-set -euo pipefail
+set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "${SCRIPT_DIR}")"
 INSTALL_SCRIPT="${PROJECT_ROOT}/install/inbox-zero.sh"
 
-# Farben
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m'
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 
-PASS=0
-FAIL=0
-TOTAL=0
+PASS=0; FAIL=0; TOTAL=0
 
-log()  { echo -e "${BLUE}[HARNESS]${NC} $*"; }
-ok()   { echo -e "${GREEN}[PASS]${NC}  $*"; PASS=$((PASS+1)); TOTAL=$((TOTAL+1)); }
-fail() { echo -e "${RED}[FAIL]${NC}  $*"; FAIL=$((FAIL+1)); TOTAL=$((TOTAL+1)); }
-warn() { echo -e "${YELLOW}[WARN]${NC}  $*"; }
+log()     { echo -e "${BLUE}[HARNESS]${NC} $*"; }
+ok()      { echo -e "${GREEN}[PASS]${NC}  $*"; PASS=$((PASS+1)); TOTAL=$((TOTAL+1)); }
+fail()    { echo -e "${RED}[FAIL]${NC}  $*"; FAIL=$((FAIL+1)); TOTAL=$((TOTAL+1)); }
+warn()    { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 section() { echo -e "\n${BLUE}=== $* ===${NC}"; }
 
-# ═══════════════════════════════════════════════════════════════════════
-# MOCK-FUNKTIONEN (für CI ohne Proxmox)
-# ═══════════════════════════════════════════════════════════════════════
+# Prüft: Muster muss vorhanden sein (-- verhindert Options-Parsing bei "--foo")
+has() { command grep -qF -- "$1" "${INSTALL_SCRIPT}"; }
+# Prüft: Muster darf NICHT vorhanden sein (Regressionstest)
+hasnt() { ! command grep -qF -- "$1" "${INSTALL_SCRIPT}"; }
 
-mock_pct() {
-  echo "MOCK pct $*" >&2
-  case "$1" in
-    status) echo "status: running" ;;
-    exec) shift; echo "MOCK EXEC: $*" ;;
-    create) echo "CT created successfully" ;;
-    start) echo "CT started" ;;
-    *) echo "MOCK pct $*" ;;
-  esac
-  return 0
-}
-
-mock_pveam() {
-  echo "MOCK pveam $*" >&2
-  return 0
-}
-
-mock_systemctl() {
-  echo "MOCK systemctl $*" >&2
-  return 0
-}
-
-mock_curl() {
-  echo "MOCK curl $*" >&2
-  if [[ "$*" == *"health"* ]]; then
-    echo '{"status":"ok"}'
-  fi
-  return 0
-}
-
-mock_docker() {
-  echo "MOCK docker $*" >&2
-  return 0
-}
+assert_has()   { local desc="$1" pat="$2"; if has "$pat";   then ok "$desc"; else fail "$desc (fehlt: ${pat})"; fi; }
+assert_hasnt() { local desc="$1" pat="$2"; if hasnt "$pat"; then ok "$desc"; else fail "$desc (unerwünscht: ${pat})"; fi; }
 
 # ═══════════════════════════════════════════════════════════════════════
 # TESTS
 # ═══════════════════════════════════════════════════════════════════════
 
 test_syntax() {
-  section "Syntax Checks"
-  log "Prüfe install/inbox-zero.sh mit bash -n..."
-  if bash -n "${INSTALL_SCRIPT}"; then
-    ok "bash -n: Syntax OK"
-  else
-    fail "bash -n: Syntax-Fehler"
-  fi
-
-  log "Prüfe mit shellcheck..."
+  section "Syntax & Lint"
+  if bash -n "${INSTALL_SCRIPT}"; then ok "bash -n: Syntax OK"; else fail "bash -n: Syntax-Fehler"; fi
   if command -v shellcheck >/dev/null 2>&1; then
-    if shellcheck -x "${INSTALL_SCRIPT}"; then
-      ok "shellcheck: Keine Fehler"
-    else
-      fail "shellcheck: Warnungen/Fehler gefunden"
-    fi
+    if shellcheck -x "${INSTALL_SCRIPT}"; then ok "shellcheck: clean"; else fail "shellcheck: Warnungen/Fehler"; fi
   else
-    warn "shellcheck nicht installiert – überspringe"
-    ok "shellcheck: Übersprungen (nicht installiert)"
+    warn "shellcheck nicht installiert — übersprungen"
+    ok "shellcheck: übersprungen"
   fi
 }
 
 test_variables() {
   section "Variablen & Defaults"
-  # Source das Script in einer Subshell, um Variablen zu prüfen (HOSTNAME unset, damit Default greift)
-  local output
-  output=$(bash -c '
-    unset HOSTNAME
-    source '"${INSTALL_SCRIPT}"' 2>/dev/null || true
+  local out
+  out=$(bash -c '
+    unset HOSTNAME CT_ID STORAGE TEMPLATE_STORAGE
+    source '"${INSTALL_SCRIPT}"' >/dev/null 2>&1 || true
     echo "APP=${APP}"
-    echo "CT_ID=${CT_ID}"
-    echo "HOSTNAME=${HOSTNAME}"
-    echo "STORAGE=${STORAGE}"
+    echo "CT_HOSTNAME=${CT_HOSTNAME}"
+    echo "STORAGE=[${STORAGE}]"
     echo "CORES=${CORES}"
     echo "MEMORY=${MEMORY}"
     echo "DISK=${DISK}"
     echo "PORT=${PORT}"
     echo "APP_PORT=${APP_PORT}"
+    echo "UPDATE=${UPDATE}"
     echo "TIMEZONE=${TIMEZONE}"
-  ' 2>&1 || true)
+    echo "APP_VERSION=${APP_VERSION}"
+    echo "HOST_ARCH=${HOST_ARCH}"
+    echo "REPO_RAW_BASE=${REPO_RAW_BASE}"
+  ' 2>/dev/null || true)
 
-  [[ "${output}" == *"APP=inbox-zero"* ]] && ok "APP Variable: inbox-zero" || fail "APP Variable fehlt/falsch"
-  [[ "${output}" == *"HOSTNAME=inbox-zero"* ]] && ok "HOSTNAME Default: inbox-zero" || fail "HOSTNAME Default fehlt"
-  [[ "${output}" == *"STORAGE=local-lvm"* ]] && ok "STORAGE Default: local-lvm (Thin-Pool)" || fail "STORAGE Default falsch"
-  [[ "${output}" == *"CORES=2"* ]] && ok "CORES Default: 2" || fail "CORES Default falsch"
-  [[ "${output}" == *"MEMORY=2048"* ]] && ok "MEMORY Default: 2048 MB" || fail "MEMORY Default falsch"
-  [[ "${output}" == *"DISK=8"* ]] && ok "DISK Default: 8 GB" || fail "DISK Default falsch"
-  [[ "${output}" == *"PORT=80"* ]] && ok "PORT Default: 80" || fail "PORT Default falsch"
-  [[ "${output}" == *"APP_PORT=3000"* ]] && ok "APP_PORT Default: 3000" || fail "APP_PORT Default falsch"
+  [[ "${out}" == *"APP=inbox-zero"* ]]             && ok "APP=inbox-zero"            || fail "APP falsch"
+  [[ "${out}" == *"CT_HOSTNAME=inbox-zero"* ]]     && ok "CT_HOSTNAME=inbox-zero (nicht HOSTNAME!)" || fail "CT_HOSTNAME falsch"
+  [[ "${out}" == *"STORAGE=[]"* ]]                 && ok "STORAGE leer = Auto-Erkennung"           || fail "STORAGE-Default falsch"
+  [[ "${out}" == *"CORES=2"* ]]                    && ok "CORES=2"                   || fail "CORES falsch"
+  [[ "${out}" == *"MEMORY=2048"* ]]                && ok "MEMORY=2048"               || fail "MEMORY falsch"
+  [[ "${out}" == *"DISK=8"* ]]                     && ok "DISK=8"                    || fail "DISK falsch"
+  [[ "${out}" == *"PORT=80"* ]]                    && ok "PORT=80"                   || fail "PORT falsch"
+  [[ "${out}" == *"APP_PORT=3000"* ]]              && ok "APP_PORT=3000"             || fail "APP_PORT falsch"
+  [[ "${out}" == *"UPDATE=0"* ]]                   && ok "UPDATE=0"                  || fail "UPDATE falsch"
+  [[ "${out}" == *"APP_VERSION=1.1.0"* ]]          && ok "APP_VERSION=1.1.0"          || fail "APP_VERSION falsch"
+  [[ "${out}" == *"HOST_ARCH=amd64"* || "${out}" == *"HOST_ARCH=arm64"* ]] && ok "HOST_ARCH erkannt" || fail "HOST_ARCH fehlt"
+  [[ "${out}" == *"HatchetMan111/InboxZeroServer"* ]] && ok "REPO_RAW_BASE korrekt"   || fail "REPO_RAW_BASE falsch"
 }
 
 test_functions_exist() {
   section "Funktionen vorhanden"
-  local funcs=("log" "ok" "warn" "err" "die" "run_in_ct" "write_in_ct" "wait_for_ct_network" "verify_ct_started" "apt_update" "apt_install" "gen_password" "gen_nextauth_secret" "main")
-  for f in "${funcs[@]}"; do
-    if grep -q "^${f}()" "${INSTALL_SCRIPT}"; then
-      ok "Funktion ${f}() definiert"
-    else
-      fail "Funktion ${f}() fehlt"
-    fi
+  local f
+  for f in log ok warn err die run_in_ct write_in_ct gen_password gen_hex32 gen_hex16 \
+           detect_template detect_template_storage detect_ct_storage \
+           wait_for_ct_network verify_ct_started ct_ip apt_update apt_install \
+           validate_inputs app_responds wait_for_health \
+           do_update main; do
+    if grep -qE "^${f}\(\)" "${INSTALL_SCRIPT}"; then ok "Funktion ${f}()"; else fail "Funktion ${f}() fehlt"; fi
   done
 }
 
-test_set_euo_pipefail() {
-  section "Sicherheits-Options"
-  if head -30 "${INSTALL_SCRIPT}" | grep -q "set -euo pipefail"; then
-    ok "set -euo pipefail am Script-Anfang"
-  else
-    fail "set -euo pipefail fehlt"
-  fi
+test_safety() {
+  section "Sicherheit & Guards"
+  assert_has   "set -euo pipefail"                "set -euo pipefail"
+  assert_has   "Root-Check"                       'EUID'
+  assert_has   "pct-Verfügbarkeit geprüft"        "command -v pct"
+  assert_has   "pvesm-Verfügbarkeit geprüft"      "command -v pvesm"
+  assert_has   "Source-Guard (BASH_SOURCE)"       '#BASH_SOURCE'
+  assert_has   "Entrypoint via bash -c erlaubt"   '-eq 0'
 }
 
-test_root_check() {
-  section "Root-Check"
-  if grep -q 'EUID -ne 0' "${INSTALL_SCRIPT}"; then
-    ok "Root-Check implementiert"
-  else
-    fail "Root-Check fehlt"
-  fi
+# ── Regressionstests für die 5 Live-Bugs ────────────────────────────
+test_regression_bugs() {
+  section "Regression: 5 Live-Bugs"
+
+  # BUG 1: Template-Name war hardcodet & veraltet ("no such template")
+  assert_hasnt "BUG1: kein hardcodeter Template-Version-Suffix" "12.7-1"
+  assert_has   "BUG1: pveam list (installierte Templates)"     "pveam list"
+  assert_has   "BUG1: pveam available (Repo-Fallback)"         "pveam available"
+  assert_has   "BUG1: pveam update (Liste erneuern)"           "pveam update"
+  assert_has   "BUG1: pveam download (Auto-Download)"          "pveam download"
+
+  # BUG 2: HOSTNAME kollidierte mit Bash-Builtin
+  assert_hasnt "BUG2: kein 'HOSTNAME=\${HOSTNAME:-' mehr" 'HOSTNAME="${HOSTNAME:-'
+  assert_has   "BUG2: CT_HOSTNAME verwendet"                'CT_HOSTNAME='
+  assert_has   "BUG2: --hostname \${CT_HOSTNAME}"           '--hostname "${CT_HOSTNAME}"'
+
+  # BUG 3: Falsche Env-Namen (NEXTAUTH_SECRET != AUTH_SECRET)
+  assert_hasnt "BUG3: kein NEXTAUTH_SECRET"                 "NEXTAUTH_SECRET"
+  assert_has   "BUG3: AUTH_SECRET (Upstream-Name)"          "AUTH_SECRET="
+  assert_has   "BUG3: EMAIL_ENCRYPT_SECRET"                 "EMAIL_ENCRYPT_SECRET="
+  assert_has   "BUG3: EMAIL_ENCRYPT_SALT"                   "EMAIL_ENCRYPT_SALT="
+  assert_has   "BUG3: INTERNAL_API_KEY"                     "INTERNAL_API_KEY="
+  assert_has   "BUG3: API_KEY_SALT"                         "API_KEY_SALT="
+  assert_has   "BUG3: CRON_SECRET"                          "CRON_SECRET="
+  assert_has   "BUG3: NEXT_PUBLIC_BASE_URL (Upstream-Name)" "NEXT_PUBLIC_BASE_URL"
+  assert_hasnt "BUG3: kein NEXT_PUBLIC_APP_URL"             "NEXT_PUBLIC_APP_URL"
+
+  # BUG 4: Falsche Compose-Struktur
+  assert_has   "BUG4: Service 'db' (nicht postgres)"        "  db:"
+  assert_has   "BUG4: POSTGRES_DB=inboxzero"                "POSTGRES_DB=inboxzero"
+  assert_has   "BUG4: serverless-redis-http Service"         "serverless-redis-http"
+  assert_has   "BUG4: REDIS_HTTP_URL"                       "REDIS_HTTP_URL"
+  assert_has   "BUG4: REDIS_HTTP_TOKEN"                     "REDIS_HTTP_TOKEN"
+  assert_has   "BUG4: Image ghcr.io/elie222/inbox-zero"      "ghcr.io/elie222/inbox-zero:latest"
+
+  # BUG 5: Node.js war unnötig (Image ist prebuilt, Migration im Entrypoint)
+  assert_hasnt "BUG5: kein NodeSource-Install mehr"         "nodesource.com"
+
+  # BUG 6: Healthcheck pruefte nur nginx-statisch (App konnte crash-loop)
+  assert_has   "BUG6: App-Healthcheck /api/health"          "/api/health"
+  assert_has   "BUG6: app_responds()-Fallback auf /"        'app_responds()'
+  assert_has   "BUG6: wait_for_health() prueft beides"      'app_responds; then'
+
+  # BUG 7: APP_PORT im Compose hardcodiert statt Variable
+  assert_hasnt "BUG7: kein hardcodiertes 127.0.0.1:3000:3000" '127.0.0.1:3000:3000'
+
+  # BUG 8: SSH-Key per Quote-String injizierbar
+  assert_hasnt "BUG8: kein alter SSH-Key-Quote-String"       "authorized_keys && chmod 700 /root/.ssh && chmod"
+  assert_has   "BUG8: SSH-Key via stdin (printf | pct exec)" 'printf '\''%s\n'\'' "${SSH_KEY}" | pct exec'
+
+  # BUG 9: Template-Arch hardcodiert amd64 + Debian-13-Default
+  assert_hasnt "BUG9: kein hardcodiertes _amd64 im Template-Pfad" '_amd64\\.tar'
+  assert_has   "BUG9: HOST_ARCH-Erkennung"                  'HOST_ARCH="amd64"'
+  assert_has   "BUG9: Debian 12 bevorzugt"                  "'debian-12-standard' 'debian-13-standard'"
 }
 
-test_pct_check() {
-  section "Proxmox-Check (pct)"
-  if grep -q 'command -v pct' "${INSTALL_SCRIPT}"; then
-    ok "pct-Verfügbarkeit geprüft"
-  else
-    fail "pct-Check fehlt"
-  fi
+test_ct_creation() {
+  section "CT-Erstellung"
+  assert_has "pct create"                    "pct create"
+  assert_has "Docker-Features nesting/keyctl" "nesting=1,keyctl=1"
+  assert_has "onboot=1 (Auto-Start)"          "--onboot 1"
+  assert_has "unprivileged=1"                 "--unprivileged 1"
+  assert_has "rootfs auf erkanntem Storage"   '--rootfs "${ct_storage}:${DISK}"'
+  assert_has "DHCP-Netzwerk mit Bridge-Var"   'bridge=${BRIDGE}'
+  assert_has "create-Log wird ausgegeben"     'tee "${create_log}"'
 }
 
-test_ct_creation_logic() {
-  section "CT-Erstellungslogik"
-  if grep -q "pct create" "${INSTALL_SCRIPT}"; then
-    ok "pct create Befehl vorhanden"
-  else
-    fail "pct create fehlt"
-  fi
-  if grep -q "features nesting=1,keyctl=1" "${INSTALL_SCRIPT}"; then
-    ok "Docker-Features (nesting, keyctl) gesetzt"
-  else
-    fail "Docker-Features fehlen"
-  fi
-  if grep -q "onboot 1" "${INSTALL_SCRIPT}"; then
-    ok "onboot=1 (Auto-Start) gesetzt"
-  else
-    fail "onboot=1 fehlt"
-  fi
-  if grep -q "unprivileged 1" "${INSTALL_SCRIPT}"; then
-    ok "Unprivilegierter Container"
-  else
-    fail "unprivileged fehlt"
-  fi
+test_storage_autodetect() {
+  section "Storage-Auto-Erkennung"
+  assert_has "pvesm status --content vztmpl"  "pvesm status --content vztmpl"
+  assert_has "pvesm status --content rootdir" "pvesm status --content rootdir"
+  assert_has "Thin-Pool (lvmthin) bevorzugt"  'lvmthin'
+  assert_has "Override STORAGE möglich"       'if [[ -n "${STORAGE}" ]]'
+  assert_has "Override TEMPLATE_STORAGE"      'if [[ -n "${TEMPLATE_STORAGE}" ]]'
 }
 
 test_docker_install() {
   section "Docker-Installation"
-  if grep -q "download.docker.com" "${INSTALL_SCRIPT}"; then
-    ok "Offizielles Docker-Repo konfiguriert"
-  else
-    fail "Docker-Repo fehlt"
-  fi
-  if grep -q "docker-compose-plugin" "${INSTALL_SCRIPT}"; then
-    ok "Docker Compose Plugin installiert"
-  else
-    fail "Compose Plugin fehlt"
-  fi
+  assert_has "Offizielles Docker-Repo"        "download.docker.com"
+  assert_has "docker.asc (keyring, kein gpg-Pipe)" "docker.asc"
+  assert_has "docker-compose-plugin"          "docker-compose-plugin"
+  assert_has "Docker enabled + gestartet"     "systemctl enable --now docker"
 }
 
-test_nodejs_install() {
-  section "Node.js 24 Installation"
-  if grep -q "nodesource.com/setup_24" "${INSTALL_SCRIPT}"; then
-    ok "Node.js 24 via NodeSource"
-  else
-    fail "Node.js 24 Setup fehlt"
-  fi
+test_apt_robustness() {
+  section "APT-Robustheit"
+  assert_has "Sandbox-Fallback (99sandbox-root)" 'APT::Sandbox::User'
+  assert_has "apt update mit Retry-Logik"        'apt-get update -qq'
 }
 
-test_env_generation() {
-  section ".env & Secrets Generierung"
-  if grep -q "NEXTAUTH_SECRET" "${INSTALL_SCRIPT}"; then
-    ok "NEXTAUTH_SECRET Generierung"
-  else
-    fail "NEXTAUTH_SECRET fehlt"
-  fi
-  if grep -q "POSTGRES_PASSWORD" "${INSTALL_SCRIPT}"; then
-    ok "PostgreSQL Password Generierung"
-  else
-    fail "Postgres Password fehlt"
-  fi
-  if grep -q "REDIS_PASSWORD" "${INSTALL_SCRIPT}"; then
-    ok "Redis Password Generierung"
-  else
-    fail "Redis Password fehlt"
-  fi
-  if grep -q "GOOGLE_CLIENT_ID" "${INSTALL_SCRIPT}"; then
-    ok "Google OAuth Platzhalter"
-  else
-    fail "Google OAuth fehlt"
-  fi
-  if grep -q "MICROSOFT_CLIENT_ID" "${INSTALL_SCRIPT}"; then
-    ok "Microsoft OAuth Platzhalter"
-  else
-    fail "Microsoft OAuth fehlt"
-  fi
-}
-
-test_docker_compose() {
+test_compose() {
   section "docker-compose.yml"
-  if grep -q "postgres:16-alpine" "${INSTALL_SCRIPT}"; then
-    ok "PostgreSQL 16 Service definiert"
-  else
-    fail "PostgreSQL Service fehlt"
-  fi
-  if grep -q "redis:7-alpine" "${INSTALL_SCRIPT}"; then
-    ok "Redis 7 Service definiert"
-  else
-    fail "Redis Service fehlt"
-  fi
-  if grep -q "ghcr.io/elie222/inbox-zero:latest" "${INSTALL_SCRIPT}"; then
-    ok "Inbox Zero App Image (GHCR)"
-  else
-    fail "App Image fehlt"
-  fi
-  if grep -q "healthcheck" "${INSTALL_SCRIPT}"; then
-    ok "Healthchecks definiert"
-  else
-    fail "Healthchecks fehlen"
-  fi
-  if grep -q "depends_on:" "${INSTALL_SCRIPT}" && grep -q "condition: service_healthy" "${INSTALL_SCRIPT}"; then
-    ok "Service Dependencies mit Healthchecks"
-  else
-    fail "Service Dependencies fehlen"
-  fi
+  assert_has "PostgreSQL 16"                       "postgres:16"
+  assert_has "Redis 7"                             "redis:7"
+  assert_has "App nur auf Loopback gebunden"       '127.0.0.1:__APP_PORT__:3000'
+  assert_has "APP_PORT-Platzhalter wird ersetzt"   'compose_content="${compose_content//__APP_PORT__/${APP_PORT}}"'
+  assert_has "DB-Healthcheck"                      "pg_isready"
+  assert_has "depends_on + service_healthy"        "condition: service_healthy"
+  assert_has "INTERNAL_API_URL"                    "INTERNAL_API_URL"
+  assert_has "restart: always"                     "restart: always"
 }
 
-test_nginx_config() {
-  section "nginx Konfiguration"
-  if grep -q "proxy_pass http://127.0.0.1:3000" "${INSTALL_SCRIPT}"; then
-    ok "Proxy zu Next.js (Port 3000)"
-  else
-    fail "Proxy Pass fehlt"
-  fi
-  if grep -q "proxy_set_header Upgrade" "${INSTALL_SCRIPT}"; then
-    ok "WebSocket/SSE Support"
-  else
-    fail "WebSocket Headers fehlen"
-  fi
-  if grep -q "client_max_body_size 50M" "${INSTALL_SCRIPT}"; then
-    ok "Upload-Limit 50MB"
-  else
-    fail "Upload-Limit fehlt"
-  fi
-  if grep -q "/health" "${INSTALL_SCRIPT}"; then
-    ok "Health-Endpoint definiert"
-  else
-    fail "Health-Endpoint fehlt"
-  fi
+test_nginx() {
+  section "nginx"
+  assert_has "Proxy auf APP_PORT"                  'proxy_pass http://127.0.0.1:${APP_PORT}'
+  assert_has "WebSocket-map-Datei"                 "00-websocket-upgrade.conf"
+  assert_has "Connection connection_upgrade"       'proxy_set_header Connection \$connection_upgrade'
+  assert_has "client_max_body_size"                "client_max_body_size 50M"
+  assert_has "X-Forwarded-Host (OAuth!)"           "X-Forwarded-Host"
+  assert_has "Health-Endpoint"                     "location = /health"
+  assert_has "nginx -t vor Reload"                 "nginx -t"
 }
 
-test_systemd_unit() {
-  section "systemd Unit"
-  if grep -q "Type=oneshot" "${INSTALL_SCRIPT}"; then
-    ok "Type=oneshot + RemainAfterExit=yes"
-  else
-    fail "systemd Type fehlt"
-  fi
-  if grep -q "Restart=on-failure" "${INSTALL_SCRIPT}"; then
-    ok "Restart=on-failure"
-  else
-    fail "Restart Policy fehlt"
-  fi
-  if grep -q "After=docker.service" "${INSTALL_SCRIPT}"; then
-    ok "After=docker.service"
-  else
-    fail "Docker Dependency fehlt"
-  fi
-  if grep -q "WorkingDirectory=/opt/inbox-zero" "${INSTALL_SCRIPT}"; then
-    ok "WorkingDirectory gesetzt"
-  else
-    fail "WorkingDirectory fehlt"
-  fi
+test_systemd() {
+  section "systemd-Unit"
+  assert_has "Type=oneshot"                 "Type=oneshot"
+  assert_has "RemainAfterExit=yes"          "RemainAfterExit=yes"
+  assert_has "Restart=on-failure"           "Restart=on-failure"
+  assert_has "After=docker.service"         "After=docker.service"
+  assert_has "WorkingDirectory"             "WorkingDirectory=/opt/inbox-zero"
+  assert_has "systemctl enable"             'systemctl enable ${SERVICE_NAME}'
+  assert_has "--remove-orphans (idempotent)" "--remove-orphans"
 }
 
-test_verification_logic() {
-  section "Verifikationslogik"
-  if grep -q "systemctl is-active" "${INSTALL_SCRIPT}"; then
-    ok "Service-Status Prüfung"
-  else
-    fail "Service-Status Check fehlt"
-  fi
-  if grep -q "curl.*health" "${INSTALL_SCRIPT}"; then
-    ok "HTTP Healthcheck"
-  else
-    fail "HTTP Healthcheck fehlt"
-  fi
-  if grep -q "ct_ip" "${INSTALL_SCRIPT}"; then
-    ok "CT-IP Ermittlung für Output"
-  else
-    fail "CT-IP Output fehlt"
-  fi
+test_verification() {
+  section "Verifikation"
+  assert_has "Healthcheck-Loop mit Timeout"  'curl -fsS "http://127.0.0.1:${PORT}/health"'
+  assert_has "max. 600s Wartezeit (Migration)" 'wait_for_health 600'
+  assert_has "Web-UI-URL im Output"          '${base_url}/"'
 }
 
-test_error_handling() {
-  section "Fehlerbehandlung & Debug-Output"
-  if grep -q "journalctl -n 50" "${INSTALL_SCRIPT}"; then
-    ok "Journal-Logs bei Fehler"
-  else
-    fail "Journal-Logs fehlen"
-  fi
-  if grep -q "docker compose logs" "${INSTALL_SCRIPT}"; then
-    ok "Docker Compose Logs bei Fehler"
-  else
-    fail "Docker Logs fehlen"
-  fi
-  if grep -q "PIPESTATUS" "${INSTALL_SCRIPT}"; then
-    ok "PIPESTATUS für pct create Prüfung"
-  else
-    fail "PIPESTATUS Check fehlt"
-  fi
+test_error_reporting() {
+  section "Fehler-Diagnose (volle Kette)"
+  assert_has "journalctl-Auszug"             "journalctl -n 50"
+  assert_has "systemctl status bei Fehler"   'systemctl status "${SERVICE_NAME}"'
+  assert_has "docker compose ps"             "docker compose ps"
+  assert_has "docker compose logs --tail"    "docker compose logs --tail=120"
+  assert_has "nginx error.log"               "/var/log/nginx/error.log"
+  assert_has "docker stats (RAM-Check)"      "docker stats --no-stream"
+}
+
+test_update_mode() {
+  section "Update-Modus"
+  assert_has "UPDATE-Variable"               'UPDATE="${UPDATE:-0}"'
+  assert_has "do_update()"                   "do_update()"
+  assert_has "docker compose pull beim Update" 'docker compose -f ${COMPOSE_FILE} pull'
+  assert_has "Restart nach Update"           'systemctl restart ${SERVICE_NAME}'
+  assert_has "Healthcheck nach Update"       'Update erfolgreich'
+}
+
+test_validation() {
+  section "Input-Validierung & Guards"
+  assert_has "validate_inputs() existiert"        'validate_inputs()'
+  assert_has "Zahlen-Check (Regex)"               '=~ ^[0-9]+$'
+  assert_has "CORES-Range 1..64"                  'CORES >= 1 && CORES <= 64'
+  assert_has "PORT-Range 1..65535"                'PORT >= 1 && PORT <= 65535'
+  assert_has "PORT != APP_PORT"                   'PORT}" != "${APP_PORT'
+  assert_has "CT_HOSTNAME-Regex"                  'CT_HOSTNAME}" =~ ^[a-z0-9]'
+  assert_has "Bridge-Existenz-Check"              'ip link show "${BRIDGE}"'
+  assert_has "Storage-Existenz-Check (pvesm)"     'grep -qx "${STORAGE}"'
+  assert_has "CT_ID >= 100"                       'CT_ID >= 100'
+  assert_has "BASE_URL ohne :80 (OAuth-sauber)"   'PORT}" != "80"'
+  assert_has "ct_ip-Guard (leere IP = Abbruch)"   'hat keine IPv4-Adresse'
+  assert_has "wait_for_health() im Update-Pfad"   'wait_for_health 300'
+  assert_has "wait_for_health() im Install-Pfad"  'wait_for_health 600'
+  assert_has "Docker-GPG mit Retry"               '--retry 3'
+}
+
+test_reference_files() {
+  section "Referenz-Dateien synchron"
+  local svc="${PROJECT_ROOT}/systemd/inbox-zero.service"
+  local ngx="${PROJECT_ROOT}/nginx/inbox-zero.conf"
+  local ws="${PROJECT_ROOT}/nginx/00-websocket-upgrade.conf"
+  local lic="${PROJECT_ROOT}/LICENSE"
+  local rd="${PROJECT_ROOT}/README.md"
+
+  grep -qF -- "--remove-orphans" "${svc}" && ok "systemd-Ref: --remove-orphans" || fail "systemd-Ref veraltet (--remove-orphans fehlt)"
+  grep -qF "TimeoutStartSec=600" "${svc}" && ok "systemd-Ref: TimeoutStartSec=600" || fail "systemd-Ref veraltet (Timeout)"
+  grep -qF 'proxy_pass http://127.0.0.1:3000' "${ngx}" && ok "nginx-Ref: Proxy auf :3000" || fail "nginx-Ref veraltet"
+  grep -qF 'Connection $connection_upgrade' "${ngx}" && ok "nginx-Ref: WebSocket-Upgrade" || fail "nginx-Ref: Connection fehlt"
+  grep -qF 'map $http_upgrade $connection_upgrade' "${ws}" && ok "nginx-WS-Map vorhanden" || fail "nginx-WS-Map fehlt/falsch"
+  grep -qF "MIT License" "${lic}" && ok "LICENSE (MIT) vorhanden" || fail "LICENSE fehlt"
+  grep -qF 'CT_HOSTNAME' "${rd}" && ok "README: CT_HOSTNAME dokumentiert" || fail "README: CT_HOSTNAME fehlt"
+  grep -qF 'UPDATE=1 CT_ID=' "${rd}" && ok "README: UPDATE-Syntax korrekt" || fail "README: UPDATE-Syntax falsch"
+  grep -qF 'inbox-zero_database-data' "${rd}" && ok "README: korrekte Volume-Namen" || fail "README: Volume-Namen falsch"
+  grep -qF 'raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main/install/inbox-zero.sh' "${rd}" && ok "README: Einzeiler-URL korrekt" || fail "README: Einzeiler-URL falsch"
+  ! grep -qF '12.7-1' "${rd}" && ok "README: kein veralteter Template-Name" || fail "README: 12.7-1 noch enthalten"
+  ! grep -qF 'cd /opt/inbox-zero && git pull' "${rd}" && ok "README: kein git-pull-Update mehr" || fail "README: veraltetes git-pull-Update"
 }
 
 test_final_output() {
   section "Finale Ausgabe"
-  if grep -q "NÄCHSTE SCHRITTE" "${INSTALL_SCRIPT}"; then
-    ok "Post-Install Hinweise (OAuth)"
-  else
-    fail "Post-Install Hinweise fehlen"
-  fi
-  if grep -q "pct exec.*nano.*\.env" "${INSTALL_SCRIPT}"; then
-    ok "Anleitung: .env editieren"
-  else
-    fail ".env Editier-Hinweis fehlt"
-  fi
-  if grep -q "systemctl restart inbox-zero" "${INSTALL_SCRIPT}"; then
-    ok "Restart-Anweisung"
-  else
-    fail "Restart-Anweisung fehlt"
-  fi
+  assert_has "NÄCHSTE SCHRITTE"              "NÄCHSTE SCHRITTE"
+  assert_has "OAuth-Redirect-URI Google"     "/api/auth/callback/google"
+  assert_has "OAuth-Redirect-URI Microsoft"  "/api/auth/callback/microsoft"
+  assert_has "LLM_API_KEY-Hinweis"           "LLM_API_KEY="
+  assert_has "Update-Einzeiler"              'UPDATE=1 CT_ID=${CT_ID}'
+  assert_has "Uninstall-Hinweis"             "pct destroy"
 }
 
 # ═══════════════════════════════════════════════════════════════════════
-# LIVE-TESTS (nur mit --live Flag)
+# LIVE-TESTS
 # ═══════════════════════════════════════════════════════════════════════
 
 live_test_install() {
-  section "LIVE: Installation Test"
-  log "Erstelle Test-CT (ID 999)..."
-  CT_ID=999 HOSTNAME=inbox-zero-test STORAGE=local-lvm CORES=1 MEMORY=1024 DISK=4 \
+  section "LIVE: Installation"
+  log "Erstelle Test-CT 999 ..."
+  CT_ID=999 CT_HOSTNAME=inbox-zero-test CORES=2 MEMORY=2048 DISK=8 \
     bash "${INSTALL_SCRIPT}" 2>&1 | tee /tmp/harness-live.log
-
-  if [[ ${PIPESTATUS[0]} -eq 0 ]]; then
-    ok "LIVE Installation erfolgreich"
-  else
-    fail "LIVE Installation fehlgeschlagen (siehe /tmp/harness-live.log)"
-    return 1
-  fi
+  local rc="${PIPESTATUS[0]}"
+  if [[ "${rc}" -eq 0 ]]; then ok "LIVE-Installation erfolgreich"; else fail "LIVE-Installation fehlgeschlagen (Exit ${rc}, /tmp/harness-live.log)"; return 1; fi
 }
 
 live_test_reboot() {
   section "LIVE: Reboot-Test"
-  log "Starte CT 999 neu..."
   pct reboot 999
-  sleep 10
-  log "Prüfe Services nach Reboot..."
-  if pct exec 999 -- systemctl is-active --quiet inbox-zero; then
-    ok "Service läuft nach Reboot"
-  else
-    fail "Service NICHT nach Reboot"
-    pct exec 999 -- systemctl status inbox-zero --no-pager -l
-    return 1
-  fi
-  if pct exec 999 -- curl -fsS --max-time 10 http://localhost/health >/dev/null; then
+  local i=0
+  while (( i < 120 )); do
+    if pct exec 999 -- systemctl is-active --quiet inbox-zero 2>/dev/null; then
+      ok "Service läuft nach Reboot"
+      break
+    fi
+    sleep 5; i=$((i+5))
+  done
+  (( i >= 120 )) && fail "Service NICHT nach Reboot aktiv"
+
+  if pct exec 999 -- timeout 5 curl -fsS http://127.0.0.1/health >/dev/null 2>&1; then
     ok "Healthcheck nach Reboot OK"
   else
     fail "Healthcheck nach Reboot fehlgeschlagen"
+    pct exec 999 -- journalctl -u inbox-zero -n 80 --no-pager || true
     return 1
   fi
 }
 
 live_test_cleanup() {
   section "LIVE: Cleanup"
-  log "Zerstöre Test-CT 999..."
   pct stop 999 --force 2>/dev/null || true
   pct destroy 999 --purge 2>/dev/null || true
-  ok "Test-CT bereinigt"
+  ok "Test-CT 999 entfernt"
+}
+
+run_live_tests() {
+  [[ ${EUID} -eq 0 ]] || { fail "LIVE braucht Root"; return 1; }
+  command -v pct >/dev/null 2>&1 || { fail "Kein Proxmox-Host (pct fehlt)"; return 1; }
+  live_test_install && live_test_reboot
+  live_test_cleanup
 }
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -423,38 +355,25 @@ live_test_cleanup() {
 # ═══════════════════════════════════════════════════════════════════════
 
 run_mock_tests() {
-  log "Starte MOCK-Tests (CI-Modus)..."
+  log "Starte MOCK-Tests (CI)..."
   test_syntax
   test_variables
   test_functions_exist
-  test_set_euo_pipefail
-  test_root_check
-  test_pct_check
-  test_ct_creation_logic
+  test_safety
+  test_regression_bugs
+  test_ct_creation
+  test_storage_autodetect
   test_docker_install
-  test_nodejs_install
-  test_env_generation
-  test_docker_compose
-  test_nginx_config
-  test_systemd_unit
-  test_verification_logic
-  test_error_handling
+  test_apt_robustness
+  test_compose
+  test_nginx
+  test_systemd
+  test_verification
+  test_error_reporting
+  test_update_mode
+  test_validation
+  test_reference_files
   test_final_output
-}
-
-run_live_tests() {
-  if [[ $EUID -ne 0 ]]; then
-    fail "LIVE-Tests brauchen Root (sudo)"
-    return 1
-  fi
-  if ! command -v pct >/dev/null 2>&1; then
-    fail "Kein Proxmox Host (pct fehlt)"
-    return 1
-  fi
-  log "Starte LIVE-Tests auf Proxmox-Host..."
-  live_test_install
-  live_test_reboot
-  live_test_cleanup
 }
 
 print_summary() {
@@ -462,44 +381,27 @@ print_summary() {
   echo "═══════════════════════════════════════"
   echo "  HARNESS SUMMARY"
   echo "═══════════════════════════════════════"
-  echo -e "  Total:  ${TOTAL}"
+  printf "  Total:  %s\n" "${TOTAL}"
   echo -e "  ${GREEN}Passed:${NC} ${PASS}"
   echo -e "  ${RED}Failed:${NC} ${FAIL}"
   echo "═══════════════════════════════════════"
-  if [[ ${FAIL} -eq 0 ]]; then
-    echo -e "${GREEN}ALLE TESTS BESTANDEN${NC}"
-    return 0
-  else
-    echo -e "${RED}${FAIL} TEST(S) FEHLGESCHLAGEN${NC}"
-    return 1
-  fi
+  if [[ ${FAIL} -eq 0 ]]; then echo -e "${GREEN}ALLE TESTS BESTANDEN${NC}"; return 0; fi
+  echo -e "${RED}${FAIL} TEST(S) FEHLGESCHLAGEN${NC}"; return 1
 }
 
 usage() {
   cat <<EOF
 Usage: $0 [--live|--help]
-
-  --live    Führt Live-Installation auf Proxmox-Host durch (braucht Root + pct)
-  --help    Zeigt diese Hilfe
-
-Ohne Flags: Mock-Tests für CI (Syntax, Variablen, Logik-Prüfungen)
+  --live   Live-Installation auf Proxmox-Host (Root + pct nötig)
+  --help   Diese Hilfe
+Ohne Flags: Mock-Tests (Syntax, Lint, Patterns, Regressionstests)
 EOF
 }
 
-main() {
-  case "${1:-}" in
-    --live)
-      run_live_tests
-      print_summary
-      ;;
-    --help|-h)
-      usage
-      ;;
-    *)
-      run_mock_tests
-      print_summary
-      ;;
-  esac
-}
+case "${1:-}" in
+  --live) run_live_tests ;;
+  --help|-h) usage; exit 0 ;;
+  *) run_mock_tests ;;
+esac
 
-main "$@"
+print_summary

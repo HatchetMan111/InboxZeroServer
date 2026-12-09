@@ -9,27 +9,16 @@ Wants=network-online.target
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=/opt/inbox-zero
-ExecStart=/usr/bin/docker compose up -d
+ExecStart=/usr/bin/docker compose up -d --remove-orphans
 ExecStop=/usr/bin/docker compose down
 ExecReload=/usr/bin/docker compose up -d --force-recreate
-TimeoutStartSec=180
-TimeoutStopSec=60
+TimeoutStartSec=600
+TimeoutStopSec=120
 Restart=on-failure
-RestartSec=10
-StartLimitIntervalSec=60
-StartLimitBurst=3
-
-# Logging
+RestartSec=15
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=inbox-zero
-
-# Security hardening
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/opt/inbox-zero /var/lib/docker
 
 [Install]
 WantedBy=multi-user.target

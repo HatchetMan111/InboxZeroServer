@@ -3,71 +3,77 @@
 # Installs Inbox Zero (elie222/inbox-zero) as Docker-in-LXC
 # https://github.com/elie222/inbox-zero
 #
-# Usage (Einzeiler):
+# Usage:
 #   bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main/install/inbox-zero.sh)"
 #
-# Optionale Umgebungsvariablen (vor dem Einzeiler exportieren oder inline):
+# Update-Modus (bestehenden CT aktualisieren):
+#   UPDATE=1 CT_ID=123 bash -c "$(wget -qLO - ...)"
+#
+# Optionale Umgebungsvariablen:
 #   CT_ID=100        # Container-ID (Standard: nächste freie)
-#   HOSTNAME=inbox-zero
-#   STORAGE=local-lvm
+#   CT_HOSTNAME=inbox-zero
+#   STORAGE=local-lvm        # leer = automatisch (Thin-Pool bevorzugt)
+#   TEMPLATE_STORAGE=local   # leer = automatisch (erstes vztmpl-Storage)
 #   CORES=2
 #   MEMORY=2048
 #   DISK=8
-#   PORT=80
-#   APP_PORT=3000
+#   PORT=80                  # Externer nginx-Port
+#   APP_PORT=3000            # Interner Next.js-Port (loopback)
 #   TIMEZONE=Europe/Berlin
-#   PASSWORD=        # Root-PW im CT (Standard: zufällig generiert)
-#   SSH_KEY=         # Authorized Key für root im CT (optional)
+#   PASSWORD=                # Root-PW im CT (leer = generiert)
+#   SSH_KEY=                 # Authorized Key für root@CT
+#   BRIDGE=vmbr0
 #
 # Nach Installation:
-#   1. pct exec <CT_ID> -- nano /opt/inbox-zero/.env   # OAuth-Keys eintragen
+#   1. pct exec <CT_ID> -- nano /opt/inbox-zero/.env   # OAuth + LLM-Keys
 #   2. pct exec <CT_ID> -- systemctl restart inbox-zero
 #   3. Web-UI: http://<CT-IP>/
 
 set -euo pipefail
 
 # ═══════════════════════════════════════════════════════════════════════
-# KONFIGURATION (Variablen oben – Community-Scripts-Konvention)
+# KONFIGURATION
 # ═══════════════════════════════════════════════════════════════════════
 
 # shellcheck disable=SC2034
 APP="inbox-zero"
+APP_VERSION="1.1.0"
 REPO_RAW_BASE="https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main"
-# Wird zur Laufzeit durch sed ersetzt, falls Repo umbenannt wird
-# REPO_RAW_BASE="https://raw.githubusercontent.com/HatchetMan111/InboxZero-Proxmox/main"
 
-# shellcheck disable=SC2034
-CT_ID="${CT_ID:-$(pvesh get /cluster/nextid 2>/dev/null || echo 100)}"
-HOSTNAME="${HOSTNAME:-inbox-zero}"
-STORAGE="${STORAGE:-local-lvm}"
+# Host-/Template-Architektur erkennen (amd64 ist Standard, arm64 zukunftssicher)
+case "$(uname -m)" in
+  x86_64|amd64)   HOST_ARCH="amd64" ;;
+  aarch64|arm64)  HOST_ARCH="arm64" ;;
+  *)              HOST_ARCH="amd64" ;;
+esac
+
+# ACHTUNG: NICHT "HOSTNAME" verwenden — Bash setzt diese Variable selbst!
+CT_HOSTNAME="${CT_HOSTNAME:-inbox-zero}"
+
+STORAGE="${STORAGE:-}"                 # leer = automatisch erkennen
+TEMPLATE_STORAGE="${TEMPLATE_STORAGE:-}"  # leer = automatisch erkennen
 CORES="${CORES:-2}"
-MEMORY="${MEMORY:-2048}"        # MB
-DISK="${DISK:-8}"               # GB
-PORT="${PORT:-80}"              # Externer Port (nginx)
-APP_PORT="${APP_PORT:-3000}"    # Interner Next.js Port
+MEMORY="${MEMORY:-2048}"               # MB
+DISK="${DISK:-8}"                      # GB
+PORT="${PORT:-80}"
+APP_PORT="${APP_PORT:-3000}"
 TIMEZONE="${TIMEZONE:-Europe/Berlin}"
-PASSWORD="${PASSWORD:-}"        # Leer = auto-generieren
-SSH_KEY="${SSH_KEY:-}"          # Optional: SSH Public Key für root@CT
+PASSWORD="${PASSWORD:-}"
+SSH_KEY="${SSH_KEY:-}"
+BRIDGE="${BRIDGE:-vmbr0}"
+UPDATE="${UPDATE:-0}"
 
-# Interne Konstanten
-CT_TEMPLATE="debian-12-standard_12.7-1_amd64.tar.zst"
-# shellcheck disable=SC2034
-CT_TEMPLATE_URL="http://download.proxmox.com/images/system/${CT_TEMPLATE}"
+# Interne Pfade (im Container)
 APP_DIR="/opt/inbox-zero"
 COMPOSE_FILE="${APP_DIR}/docker-compose.yml"
 ENV_FILE="${APP_DIR}/.env"
-ENV_EXAMPLE_FILE="${APP_DIR}/.env.example"
 NGINX_CONF="/etc/nginx/sites-available/inbox-zero"
 NGINX_ENABLED="/etc/nginx/sites-enabled/inbox-zero"
 SERVICE_NAME="inbox-zero"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 
-# Farben für Output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+# Farben
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 
 # ═══════════════════════════════════════════════════════════════════════
 # HILFSFUNKTIONEN
@@ -78,82 +84,206 @@ ok()   { echo -e "${GREEN}[OK]${NC}    $*"; }
 warn() { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 err()  { echo -e "${RED}[ERR]${NC}   $*" >&2; }
 
-die() {
-  err "$*"
-  exit 1
-}
+die() { err "$*"; exit 1; }
 
-# Führt Befehl im CT aus (mit Fehlerbehandlung & Logging)
+# Führt Befehl im CT aus, mit vollständiger Fehlerkette
 run_in_ct() {
   local cmd="$*"
   log "CT ${CT_ID}: ${cmd}"
-  if ! pct exec "${CT_ID}" -- bash -c "${cmd}"; then
-    local exit_code=$?
-    err "Befehl fehlgeschlagen (Exit ${exit_code}): ${cmd}"
-    err "--- Letzte 50 Zeilen CT-Log (journalctl -n 50 --no-pager) ---"
+  local rc=0
+  pct exec "${CT_ID}" -- bash -c "${cmd}" || rc=$?
+  if [[ ${rc} -ne 0 ]]; then
+    err "Befehl fehlgeschlagen (Exit ${rc}): ${cmd}"
+    err "--- journalctl -n 50 ---"
     pct exec "${CT_ID}" -- journalctl -n 50 --no-pager 2>/dev/null || true
     err "--- Ende Log ---"
     die "Installation abgebrochen bei: ${cmd}"
   fi
 }
 
-# Datei in CT schreiben (Heredoc)
+# Schreibt Datei im CT via stdin (robust gegen Sonderzeichen)
 write_in_ct() {
-  local dest="$1"
-  shift
+  local dest="$1"; shift
   local content="$*"
-  printf "%s" "${content}" | pct exec "${CT_ID}" -- tee "${dest}" >/dev/null
+  printf '%s\n' "${content}" | pct exec "${CT_ID}" -- tee "${dest}" >/dev/null
 }
 
-# Warte bis CT network ready ist
+gen_password() { head -c 1024 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 24; }
+gen_hex32()    { openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+gen_hex16()    { openssl rand -hex 16 2>/dev/null || head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+
+# ── Template automatisch finden (Namen rotieren im Proxmox-Repo!) ──────
+detect_template_storage() {
+  if [[ -n "${TEMPLATE_STORAGE}" ]]; then
+    echo "${TEMPLATE_STORAGE}"; return 0
+  fi
+  local s
+  s=$(pvesm status --content vztmpl 2>/dev/null | awk 'NR>1 {print $1; exit}')
+  [[ -z "${s}" ]] && die "Kein Storage mit Content-Type 'vztmpl' gefunden. Bitte Template-Storage anlegen: Datacenter → Storage → Add (z.B. 'local')."
+  echo "${s}"
+}
+
+detect_template() {
+  local tstor="$1"
+  local name="" pat
+
+  # Bevorzugt Debian 12 (breit getestet), sonst Debian 13 — immer passend zur Host-Architektur
+  for pat in 'debian-12-standard' 'debian-13-standard'; do
+    name=$(pveam list "${tstor}" 2>/dev/null \
+           | awk -v p="${pat}" -v a="${HOST_ARCH}" '$0 ~ p "_" && $0 ~ "_"a"\\.tar\\.(zst|gz)$" {print $1}' \
+           | sed 's|.*/||' | sort -V | tail -1)
+    [[ -n "${name}" ]] && break
+  done
+
+  if [[ -z "${name}" ]]; then
+    log "Kein Debian-Template (${HOST_ARCH}) vorhanden — aktualisiere Template-Liste..."
+    pveam update >/dev/null 2>&1 || true
+    for pat in 'debian-12-standard' 'debian-13-standard'; do
+      name=$(pveam available --section system 2>/dev/null \
+             | awk -v p="${pat}" -v a="${HOST_ARCH}" '$2 ~ ("^"p"_.*_"a"\\.tar\\.(zst|gz)$") {print $2}' \
+             | sort -V | tail -1)
+      [[ -n "${name}" ]] && break
+    done
+    [[ -z "${name}" ]] && die "Kein Debian-Template für Architektur ${HOST_ARCH} gefunden. Prüfen: pveam available --section system | grep debian"
+    log "Lade Template herunter: ${name}"
+    pveam download "${tstor}" "${name}" || die "pveam download fehlgeschlagen für ${name} (Storage: ${tstor})"
+  fi
+  echo "${name}"
+}
+
+# ── Storage automatisch wählen: Thin-Pool bevorzugt ───────────────────
+detect_ct_storage() {
+  if [[ -n "${STORAGE}" ]]; then
+    echo "${STORAGE}"; return 0
+  fi
+  local s
+  # 1. lvmthin (Thin-Pool) — beste Wahl
+  s=$(pvesm status --content rootdir 2>/dev/null | awk 'NR>1 && $2=="lvmthin" {print $1; exit}')
+  # 2. fallback: erster rootdir-fähiger Storage
+  [[ -z "${s}" ]] && s=$(pvesm status --content rootdir 2>/dev/null | awk 'NR>1 {print $1; exit}')
+  [[ -z "${s}" ]] && die "Kein Storage mit Content-Type 'rootdir' gefunden (für CT-Rootfs nötig)."
+  echo "${s}"
+}
+
 wait_for_ct_network() {
   log "Warte auf CT-Netzwerk..."
   local i=0
-  while ! pct exec "${CT_ID}" -- ping -c1 -W1 8.8.8.8 >/dev/null 2>&1; do
-    ((i++))
-    if (( i > 60 )); then
-      die "CT ${CT_ID} bekam keine Netzwerkverbindung nach 60s"
+  while ! pct exec "${CT_ID}" -- timeout 2 getent hosts deb.debian.org >/dev/null 2>&1; do
+    i=$((i+1))
+    if (( i > 90 )); then
+      err "CT ${CT_ID} hat nach 90s kein funktionierendes Netzwerk/DNS."
+      err "--- CT /etc/resolv.conf ---"
+      pct exec "${CT_ID}" -- cat /etc/resolv.conf 2>/dev/null || true
+      err "--- CT IP ---"
+      pct exec "${CT_ID}" -- ip -4 addr show 2>/dev/null || true
+      die "Netzwerk-Timeout — bitte DNS/DHCP auf dem Host prüfen."
     fi
     sleep 1
   done
-  ok "CT-Netzwerk bereit"
+  ok "CT-Netzwerk & DNS bereit"
 }
 
-# Prüft ob CT läuft, startet notfalls
 verify_ct_started() {
   local status
-  status=$(pct status "${CT_ID}" 2>/dev/null | awk '{print $2}')
+  status=$(pct status "${CT_ID}" 2>/dev/null | awk '{print $2}') || status=""
   if [[ "${status}" != "running" ]]; then
     log "Starte CT ${CT_ID}..."
-    pct start "${CT_ID}"
+    pct start "${CT_ID}" || die "pct start ${CT_ID} fehlgeschlagen"
     sleep 3
-    wait_for_ct_network
   else
     ok "CT ${CT_ID} läuft bereits"
-    wait_for_ct_network
   fi
+  wait_for_ct_network
 }
 
-# APT im CT mit Retry & Sandbox-Fix
+ct_ip() {
+  pct exec "${CT_ID}" -- hostname -I 2>/dev/null | awk '{print $1}'
+}
+
 apt_update() {
   log "APT Update im CT..."
-  run_in_ct "apt-get update -y"
+  # Sandbox-Benutzer _apt kann in LXC an Rechten scheitern -> Fallback
+  if ! pct exec "${CT_ID}" -- bash -c 'apt-get update -qq' >/dev/null 2>&1; then
+    warn "apt-get update fehlgeschlagen — Retry ohne APT-Sandbox"
+    run_in_ct "printf 'APT::Sandbox::User \"root\";\n' > /etc/apt/apt.conf.d/99sandbox-root"
+    run_in_ct "apt-get update -qq"
+  fi
 }
 
 apt_install() {
   local pkgs="$*"
   log "Installiere Pakete: ${pkgs}"
-  run_in_ct "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ${pkgs}"
+  run_in_ct "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ${pkgs}"
 }
 
-# Generiert sicheres Passwort
-gen_password() {
-  tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24
+# ── Eingaben frühzeitig validieren (klare Fehler statt kryptischer pct-Meldungen) ──
+validate_inputs() {
+  local v
+  for v in CORES MEMORY DISK PORT APP_PORT; do
+    [[ "${!v}" =~ ^[0-9]+$ ]] || die "${v} muss eine Zahl sein (aktuell: '${!v}')"
+  done
+  (( CORES >= 1 && CORES <= 64 ))                 || die "CORES muss zwischen 1 und 64 liegen"
+  (( MEMORY >= 512 && MEMORY <= 1048576 ))        || die "MEMORY muss zwischen 512 MB und 1 TB liegen"
+  (( DISK >= 2 && DISK <= 1000 ))                 || die "DISK muss zwischen 2 und 1000 GB liegen"
+  (( PORT >= 1 && PORT <= 65535 ))                || die "PORT muss zwischen 1 und 65535 liegen"
+  (( APP_PORT >= 1 && APP_PORT <= 65535 ))        || die "APP_PORT muss zwischen 1 und 65535 liegen"
+  [[ "${PORT}" != "${APP_PORT}" ]]               || die "PORT und APP_PORT dürfen nicht gleich sein (beide binden sonst denselben Port)"
+  [[ "${CT_HOSTNAME}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die "CT_HOSTNAME ungültig: '${CT_HOSTNAME}' (nur Kleinbuchstaben, Ziffern, Bindestriche erlaubt)"
+  if [[ "${UPDATE}" != "1" ]]; then
+    ip link show "${BRIDGE}" >/dev/null 2>&1 || die "Netzwerk-Bridge '${BRIDGE}' existiert auf diesem Host nicht. Verfügbare Bridges: $(ip -br link show type bridge 2>/dev/null | awk '{print $1}' | tr '\n' ' ')"
+    if [[ -n "${STORAGE}" ]]; then
+      pvesm status 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "${STORAGE}" || die "Storage '${STORAGE}' existiert nicht (pvesm status prüfen). Leer lassen für Auto-Erkennung."
+    fi
+    if [[ -n "${TEMPLATE_STORAGE}" ]]; then
+      pvesm status 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "${TEMPLATE_STORAGE}" || die "Template-Storage '${TEMPLATE_STORAGE}' existiert nicht. Leer lassen für Auto-Erkennung."
+    fi
+  fi
 }
 
-# Generiert NEXTAUTH_SECRET
-gen_nextauth_secret() {
-  openssl rand -base64 32
+# Prüft, ob die Next.js-App selbst antwortet (nicht nur nginx-statisch!)
+app_responds() {
+  pct exec "${CT_ID}" -- timeout 3 curl -fsS "http://127.0.0.1:${APP_PORT}/api/health" >/dev/null 2>&1 && return 0
+  pct exec "${CT_ID}" -- timeout 3 curl -fsS "http://127.0.0.1:${APP_PORT}/" >/dev/null 2>&1
+}
+
+# Wartet bis nginx UND App antworten
+wait_for_health() {
+  local max="${1:-300}" waited=0
+  log "Warte auf App-Healthcheck (nginx + Next.js, max. ${max}s)..."
+  while (( waited < max )); do
+    if pct exec "${CT_ID}" -- timeout 3 curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1 && app_responds; then
+      ok "Healthcheck erfolgreich (nginx + App)"
+      return 0
+    fi
+    waited=$((waited+5))
+    if (( waited < max )); then log "  ... warte (${waited}/${max}s)"; sleep 5; fi
+  done
+  return 1
+}
+
+# ═══════════════════════════════════════════════════════════════════════
+# UPDATE-MODUS
+# ═══════════════════════════════════════════════════════════════════════
+
+do_update() {
+  log "═══════════════════════════════════════════"
+  log "  Inbox Zero — UPDATE-Modus (CT ${CT_ID})"
+  log "═══════════════════════════════════════════"
+
+  pct status "${CT_ID}" >/dev/null 2>&1 || die "CT ${CT_ID} existiert nicht."
+  verify_ct_started
+
+  run_in_ct "docker compose -f ${COMPOSE_FILE} pull"
+  run_in_ct "systemctl restart ${SERVICE_NAME}"
+
+  if wait_for_health 300; then
+    ok "Update erfolgreich — http://$(ct_ip):${PORT}/"
+    return 0
+  fi
+  err "Healthcheck nach Update fehlgeschlagen."
+  pct exec "${CT_ID}" -- journalctl -u "${SERVICE_NAME}" -n 60 --no-pager 2>/dev/null || true
+  pct exec "${CT_ID}" -- bash -c "cd ${APP_DIR} && docker compose logs --tail=80" 2>/dev/null || true
+  die "Update unvollständig"
 }
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -163,297 +293,326 @@ gen_nextauth_secret() {
 main() {
   log "═══════════════════════════════════════════"
   log "  Inbox Zero Proxmox Installer"
-  log "  CT-ID: ${CT_ID} | Hostname: ${HOSTNAME}"
   log "═══════════════════════════════════════════"
 
-  # 1. Prüfen ob CT-ID schon existiert
+  # ── CT-ID bestimmen ────────────────────────────────────────────────
+  CT_ID="${CT_ID:-$(pvesh get /cluster/nextid 2>/dev/null || echo 100)}"
+  [[ "${CT_ID}" =~ ^[0-9]+$ ]] || die "CT_ID muss eine Zahl sein (aktuell: '${CT_ID}')"
+  (( CT_ID >= 100 )) || die "CT_ID muss >= 100 sein (aktuell: ${CT_ID})"
+  validate_inputs
+  log "Inbox Zero Installer v${APP_VERSION} — CT-ID: ${CT_ID} | Hostname: ${CT_HOSTNAME} | Arch: ${HOST_ARCH}"
+
+  if [[ "${UPDATE}" == "1" ]]; then
+    do_update
+    return 0
+  fi
+
   if pct status "${CT_ID}" >/dev/null 2>&1; then
-    die "CT ${CT_ID} existiert bereits. Andere ID wählen: CT_ID=123 bash -c \"\$(wget -qLO - ...)\""
+    die "CT ${CT_ID} existiert bereits. Update: UPDATE=1 CT_ID=${CT_ID} bash -c \"\$(wget -qLO - ${REPO_RAW_BASE}/install/inbox-zero.sh)\""
   fi
 
-  # 2. Template prüfen / herunterladen
-  log "Prüfe Template: ${CT_TEMPLATE}"
-  if ! pveam list local | grep -q "${CT_TEMPLATE}"; then
-    log "Lade Template herunter..."
-    pveam download local "${CT_TEMPLATE}" || die "Template-Download fehlgeschlagen"
-  fi
-  ok "Template verfügbar"
+  # ── Storages & Template erkennen ───────────────────────────────────
+  local ct_storage tpl_storage template
+  ct_storage=$(detect_ct_storage)
+  tpl_storage=$(detect_template_storage)
+  log "CT-Storage: ${ct_storage} | Template-Storage: ${tpl_storage}"
+  template=$(detect_template "${tpl_storage}")
+  ok "Template: ${template}"
 
-  # 3. CT erstellen
-  log "Erstelle CT ${CT_ID} auf ${STORAGE}..."
+  # ── CT erstellen ───────────────────────────────────────────────────
   local ct_password="${PASSWORD:-$(gen_password)}"
-  pct create "${CT_ID}" "local:vztmpl/${CT_TEMPLATE}" \
-    -hostname "${HOSTNAME}" \
-    -cores "${CORES}" \
-    -memory "${MEMORY}" \
-    -swap 512 \
-    -rootfs "${STORAGE}:${DISK}" \
-    -net0 name=eth0,bridge=vmbr0,ip=dhcp \
-    -timezone "${TIMEZONE}" \
-    -password "${ct_password}" \
-    -features nesting=1,keyctl=1 \
-    -onboot 1 \
-    -startup order=10 \
-    -unprivileged 1 \
-    2>&1 | tee "/tmp/pct-create-${CT_ID}.log"
+  local create_log="/tmp/pct-create-${CT_ID}.log"
 
-  if [[ ${PIPESTATUS[0]} -ne 0 ]]; then
-    err "CT-Erstellung fehlgeschlagen (siehe /tmp/pct-create-${CT_ID}.log)"
+  log "Erstelle CT ${CT_ID}..."
+  if ! pct create "${CT_ID}" "${tpl_storage}:vztmpl/${template}" \
+      --hostname "${CT_HOSTNAME}" \
+      --cores "${CORES}" \
+      --memory "${MEMORY}" \
+      --swap 512 \
+      --rootfs "${ct_storage}:${DISK}" \
+      --net0 "name=eth0,bridge=${BRIDGE},ip=dhcp" \
+      --timezone "${TIMEZONE}" \
+      --password "${ct_password}" \
+      --features nesting=1,keyctl=1 \
+      --onboot 1 \
+      --startup order=10 \
+      --unprivileged 1 2>&1 | tee "${create_log}"; then
+    err "CT-Erstellung fehlgeschlagen. Vollständiges Log: ${create_log}"
+    cat "${create_log}" >&2
     exit 1
   fi
   ok "CT ${CT_ID} erstellt"
 
-  # 4. SSH-Key falls übergeben
   if [[ -n "${SSH_KEY}" ]]; then
-    log "Hinterlege SSH-Key..."
-    run_in_ct "mkdir -p /root/.ssh && echo '${SSH_KEY}' >> /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys"
+    log "Hinterlege SSH-Key (sicher via stdin, keine Quote-Probleme)..."
+    printf '%s\n' "${SSH_KEY}" | pct exec "${CT_ID}" -- bash -c 'mkdir -p /root/.ssh && chmod 700 /root/.ssh && cat >> /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys' \
+      || die "SSH-Key konnte nicht hinterlegt werden"
   fi
 
-  # 5. CT starten & Netzwerk warten
   verify_ct_started
 
-  # 6. Basis-Pakete & Docker installieren
-  log "Installiere Basis-Pakete..."
-  apt_update
-  apt_install "curl gnupg2 ca-certificates lsb-release git nginx openssl"
+  # CT-IP mit Guard (leer = kaputte BASE_URL/OAuth-Redirects!)
+  local ip="" ip_try=0
+  while [[ -z "${ip}" ]] && (( ip_try < 30 )); do
+    ip=$(ct_ip)
+    [[ -z "${ip}" ]] && { sleep 2; ip_try=$((ip_try+1)); }
+  done
+  if [[ -z "${ip}" ]]; then
+    err "--- CT Netzwerkstatus ---"
+    pct exec "${CT_ID}" -- ip -4 addr show 2>/dev/null || true
+    pct exec "${CT_ID}" -- cat /etc/resolv.conf 2>/dev/null || true
+    die "CT ${CT_ID} hat keine IPv4-Adresse (DHCP auf Bridge ${BRIDGE} prüfen)"
+  fi
+  log "CT-IP: ${ip}"
 
-  # Docker Repository & Installation
+  # Öffentliche Basis-URL (ohne :80 — sonst OAuth-Redirect-Mismatch)
+  local base_url="http://${ip}"
+  [[ "${PORT}" != "80" ]] && base_url="http://${ip}:${PORT}"
+
+  # ── Basis-Pakete ───────────────────────────────────────────────────
+  apt_update
+  apt_install "curl ca-certificates gnupg git nginx openssl jq"
+
+  # ── Docker ─────────────────────────────────────────────────────────
   log "Installiere Docker & Compose Plugin..."
   run_in_ct "install -m 0755 -d /etc/apt/keyrings"
-  run_in_ct "curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg"
-  run_in_ct "chmod a+r /etc/apt/keyrings/docker.gpg"
-  run_in_ct "echo 'deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian $(. /etc/os-release && echo \"$VERSION_CODENAME\") stable' > /etc/apt/sources.list.d/docker.list"
+  run_in_ct "curl -fsSL --retry 3 --retry-delay 2 https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc"
+  run_in_ct "chmod a+r /etc/apt/keyrings/docker.asc"
+  run_in_ct "printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian %s stable\n' \"\$(dpkg --print-architecture)\" \"\$(. /etc/os-release && echo \$VERSION_CODENAME)\" > /etc/apt/sources.list.d/docker.list"
   apt_update
   apt_install "docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
-
-  # Docker Service aktivieren
   run_in_ct "systemctl enable --now docker"
+  run_in_ct "docker compose version"
 
-  # 7. Node.js 24 (für CLI) installieren
-  log "Installiere Node.js 24..."
-  run_in_ct "curl -fsSL https://deb.nodesource.com/setup_24.x | bash -"
-  apt_install "nodejs"
-
-  # 8. App-Verzeichnis & Inbox Zero klonen
-  log "Richte App-Verzeichnis ein: ${APP_DIR}"
+  # ── App-Verzeichnis ────────────────────────────────────────────────
   run_in_ct "mkdir -p ${APP_DIR}"
-  run_in_ct "cd ${APP_DIR} && git clone https://github.com/elie222/inbox-zero.git . 2>/dev/null || git -C ${APP_DIR} pull"
 
-  # 9. .env.example generieren (Template aus Upstream)
-  log "Erstelle .env.example..."
-  local nextauth_secret
-  nextauth_secret=$(gen_nextauth_secret)
-  local postgres_password
-  postgres_password=$(gen_password)
-  local redis_password
-  redis_password=$(gen_password)
+  # ── Secrets generieren (einmalig, bleiben bei Re-Run erhalten) ─────
+  local db_password auth_secret email_encrypt_secret email_encrypt_salt
+  local internal_api_key api_key_salt cron_secret redis_http_token
 
-  cat > /tmp/env.example <<'ENVEOF'
-# Inbox Zero Configuration
-# ========================
-# Kopiere diese Datei zu .env und trage deine OAuth-Credentials ein:
-#   cp .env.example .env
-#   nano .env
-#   systemctl restart inbox-zero
+  db_password="$(gen_password)"
+  auth_secret="$(gen_hex32)"
+  email_encrypt_secret="$(gen_hex32)"
+  email_encrypt_salt="$(gen_hex16)"
+  internal_api_key="$(gen_hex32)"
+  api_key_salt="$(gen_hex32)"
+  cron_secret="$(gen_hex32)"
+  redis_http_token="$(gen_hex32)"
 
-# --- Required: NextAuth ---
-NEXTAUTH_URL=http://localhost:3000
-NEXTAUTH_SECRET=__NEXTAUTH_SECRET__
+  # ── .env schreiben (Upstream-Variablen!) ───────────────────────────
+  log "Schreibe .env (Secrets auto-generiert)..."
+  local env_content
+  env_content="$(cat <<ENVEOF
+# =============================================================================
+# Inbox Zero — Konfiguration
+# Nach Änderungen: systemctl restart inbox-zero
+# =============================================================================
 
-# --- Required: Database (PostgreSQL) ---
-DATABASE_URL=postgresql://postgres:__POSTGRES_PASSWORD__@postgres:5432/inbox_zero?schema=public
+# --- URLs (öffentliche Adresse — wichtig für OAuth-Redirects!) ---
+NEXT_PUBLIC_BASE_URL=${base_url}
 
-# --- Required: Redis ---
-REDIS_URL=redis://:__REDIS_PASSWORD__@redis:6379
+# --- Datenbank (interner Docker-Service) ---
+DATABASE_URL=postgresql://postgres:${db_password}@db:5432/inboxzero?schema=public
+DIRECT_URL=postgresql://postgres:${db_password}@db:5432/inboxzero?schema=public
+POSTGRES_USER=postgres
+POSTGRES_DB=inboxzero
+POSTGRES_PASSWORD=${db_password}
 
-# --- Optional: Google OAuth (Gmail) ---
-# Erstelle Credentials in Google Cloud Console:
-# https://console.cloud.google.com/apis/credentials
-# Authorized redirect URIs: http://<DEINE-IP>/api/auth/callback/google
+# --- Redis (HTTP-Proxy für die App) ---
+REDIS_HTTP_URL=http://serverless-redis-http:80
+REDIS_HTTP_TOKEN=${redis_http_token}
+
+# --- Pflicht-Secrets (bereits generiert — NICHT ändern ohne Datenverlust) ---
+AUTH_SECRET=${auth_secret}
+EMAIL_ENCRYPT_SECRET=${email_encrypt_secret}
+EMAIL_ENCRYPT_SALT=${email_encrypt_salt}
+INTERNAL_API_KEY=${internal_api_key}
+API_KEY_SALT=${api_key_salt}
+CRON_SECRET=${cron_secret}
+
+# --- Self-Hosting: Premium-Checks aus ---
+NEXT_PUBLIC_BYPASS_PREMIUM_CHECKS=true
+
+# =============================================================================
+# HIER EINTRAGEN: OAuth-Provider
+# =============================================================================
+# Google (Gmail) — https://console.cloud.google.com/apis/credentials
+#   Redirect URI: ${base_url}/api/auth/callback/google
 GOOGLE_CLIENT_ID=
 GOOGLE_CLIENT_SECRET=
 
-# --- Optional: Microsoft OAuth (Outlook/Office365) ---
-# Erstelle App in Azure Portal:
-# https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps
-# Redirect URI: http://<DEINE-IP>/api/auth/callback/microsoft
+# Microsoft (Outlook/365) — https://portal.azure.com → App registrations
+#   Redirect URI: ${base_url}/api/auth/callback/microsoft
 MICROSOFT_CLIENT_ID=
 MICROSOFT_CLIENT_SECRET=
+# Leer lassen für "common" (alle Tenants), oder Tenant-ID eintragen:
+MICROSOFT_TENANT_ID=
 
-# --- Optional: AI Provider (für KI-Features) ---
-# OPENAI_API_KEY=
-# ANTHROPIC_API_KEY=
+# =============================================================================
+# HIER EINTRAGEN: KI-Provider (für die KI-Features zwingend nötig)
+# =============================================================================
+# Beispiel OpenRouter:
+#   LLM_API_KEY=sk-or-v1-...
+#   DEFAULT_LLMS=openrouter:anthropic/claude-sonnet-4.5
+# Beispiel OpenAI:
+#   LLM_API_KEY=sk-...
+#   DEFAULT_LLMS=openai:gpt-4o-mini
+LLM_API_KEY=
 
-# --- App Settings ---
-NEXT_PUBLIC_APP_URL=http://localhost:3000
-PORT=3000
-NODE_ENV=production
+# Optional: lokales Ollama (kein Cloud-Zwang)
+# DEFAULT_LLMS=ollama:qwen3:4b
+# OLLAMA_BASE_URL=http://<HOST-IP>:11434/api
 ENVEOF
+)"
+  write_in_ct "${ENV_FILE}" "${env_content}"
+  run_in_ct "chmod 600 ${ENV_FILE}"
+  ok ".env erstellt"
 
-  # Platzhalter ersetzen
-  sed -i "s/__NEXTAUTH_SECRET__/${nextauth_secret}/g" /tmp/env.example
-  sed -i "s/__POSTGRES_PASSWORD__/${postgres_password}/g" /tmp/env.example
-  sed -i "s/__REDIS_PASSWORD__/${redis_password}/g" /tmp/env.example
-
-  run_in_ct "cat > ${ENV_EXAMPLE_FILE} << 'EOF'
-$(cat /tmp/env.example)
-EOF"
-  run_in_ct "cp ${ENV_EXAMPLE_FILE} ${ENV_FILE}"
-  ok ".env.example & .env erstellt (mit generierten Secrets)"
-
-  # 10. docker-compose.yml generieren (basiert auf Upstream-Struktur)
-  log "Erstelle docker-compose.yml..."
-  cat > /tmp/docker-compose.yml <<'COMPOSEEOF'
-version: '3.8'
+  # ── docker-compose.yml (Upstream-Struktur) ─────────────────────────
+  log "Schreibe docker-compose.yml..."
+  local compose_content
+  compose_content="$(cat <<'COMPOSEEOF'
+name: inbox-zero
 
 services:
-  postgres:
-    image: postgres:16-alpine
-    container_name: inbox-zero-postgres
+  db:
+    image: postgres:16
+    container_name: inbox-zero-db
+    restart: always
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: __POSTGRES_PASSWORD__
-      POSTGRES_DB: inbox_zero
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-inboxzero}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - database-data:/var/lib/postgresql/data/
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
       interval: 10s
       timeout: 5s
-      retries: 5
-    restart: unless-stopped
+      retries: 10
     networks:
-      - inbox-zero-net
+      - inbox-zero-network
 
   redis:
-    image: redis:7-alpine
+    image: redis:7
     container_name: inbox-zero-redis
-    command: redis-server --requirepass __REDIS_PASSWORD__
+    restart: always
     volumes:
-      - redis_data:/data
+      - redis-data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
-      retries: 5
-    restart: unless-stopped
+      retries: 10
     networks:
-      - inbox-zero-net
+      - inbox-zero-network
 
-  app:
-    image: ghcr.io/elie222/inbox-zero:latest
-    container_name: inbox-zero-app
+  serverless-redis-http:
+    image: hiett/serverless-redis-http:latest
+    container_name: inbox-zero-redis-http
+    restart: always
     environment:
-      - DATABASE_URL=postgresql://postgres:__POSTGRES_PASSWORD__@postgres:5432/inbox_zero?schema=public
-      - REDIS_URL=redis://:__REDIS_PASSWORD__@redis:6379
-      - NEXTAUTH_URL=http://localhost:3000
-      - NEXTAUTH_SECRET=__NEXTAUTH_SECRET__
-      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
-      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
-      - MICROSOFT_CLIENT_ID=${MICROSOFT_CLIENT_ID:-}
-      - MICROSOFT_CLIENT_SECRET=${MICROSOFT_CLIENT_SECRET:-}
-      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
-      - NEXT_PUBLIC_APP_URL=http://localhost:3000
-      - PORT=3000
-      - NODE_ENV=production
-    ports:
-      - "3000:3000"
+      SRH_MODE: env
+      SRH_TOKEN: ${REDIS_HTTP_TOKEN}
+      SRH_CONNECTION_STRING: "redis://redis:6379"
     depends_on:
-      postgres:
-        condition: service_healthy
       redis:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/api/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 40s
-    restart: unless-stopped
     networks:
-      - inbox-zero-net
+      - inbox-zero-network
+
+  web:
+    image: ghcr.io/elie222/inbox-zero:latest
+    container_name: inbox-zero-web
+    pull_policy: always
+    restart: always
+    env_file:
+      - .env
+    environment:
+      # Interne Service-DNS-Namen (überschreiben evtl. Host-Werte aus .env)
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-inboxzero}?schema=public
+      DIRECT_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-inboxzero}?schema=public
+      REDIS_HTTP_URL: http://serverless-redis-http:80
+      INTERNAL_API_URL: http://web:3000
+    depends_on:
+      db:
+        condition: service_healthy
+      serverless-redis-http:
+        condition: service_started
+    ports:
+      # Nur loopback — nginx proxyt von außen
+      - "127.0.0.1:__APP_PORT__:3000"
+    networks:
+      - inbox-zero-network
 
 volumes:
-  postgres_data:
-  redis_data:
+  database-data:
+  redis-data:
 
 networks:
-  inbox-zero-net:
-    driver: bridge
+  inbox-zero-network:
 COMPOSEEOF
-
-  # Platzhalter in docker-compose.yml ersetzen
-  sed -i "s/__NEXTAUTH_SECRET__/${nextauth_secret}/g" /tmp/docker-compose.yml
-  sed -i "s/__POSTGRES_PASSWORD__/${postgres_password}/g" /tmp/docker-compose.yml
-  sed -i "s/__REDIS_PASSWORD__/${redis_password}/g" /tmp/docker-compose.yml
-
-  run_in_ct "cat > ${COMPOSE_FILE} << 'EOF'
-$(cat /tmp/docker-compose.yml)
-EOF"
+)"
+  compose_content="${compose_content//__APP_PORT__/${APP_PORT}}"
+  write_in_ct "${COMPOSE_FILE}" "${compose_content}"
   ok "docker-compose.yml erstellt"
 
-  # 11. nginx Reverse Proxy konfigurieren
-  log "Konfiguriere nginx Reverse Proxy..."
-  cat > /tmp/nginx.conf <<'NGINXEOF'
+  # ── nginx ──────────────────────────────────────────────────────────
+  log "Konfiguriere nginx..."
+  local nginx_content
+  nginx_content="$(cat <<NGINXEOF
 server {
-    listen 80;
-    listen [::]:80;
+    listen ${PORT};
+    listen [::]:${PORT};
     server_name _;
 
     client_max_body_size 50M;
+    server_tokens off;
 
-    # Healthcheck Endpoint (für Proxmox/Monitoring)
-    location /health {
+    # Healthcheck für Proxmox/Monitoring
+    location = /health {
         access_log off;
-        return 200 "healthy\n";
         add_header Content-Type text/plain;
+        return 200 "healthy\n";
     }
 
-    # Proxy zu Next.js App
     location / {
-        proxy_pass http://127.0.0.1:3000;
+        proxy_pass http://127.0.0.1:${APP_PORT};
         proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection 'upgrade';
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_cache_bypass $http_upgrade;
-        proxy_read_timeout 120s;
-        proxy_send_timeout 120s;
-
-        # WebSocket Support für Next.js Hot Reload (dev) / SSE
-        proxy_set_header Connection "";
-    }
-
-    # Static Assets Caching
-    location /_next/static/ {
-        proxy_pass http://127.0.0.1:3000;
-        proxy_cache_valid 200 1y;
-        add_header Cache-Control "public, immutable";
-    }
-
-    # API Healthcheck
-    location /api/health {
-        proxy_pass http://127.0.0.1:3000/api/health;
-        access_log off;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$connection_upgrade;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+        proxy_buffering off;
     }
 }
 NGINXEOF
-
-  run_in_ct "cat > ${NGINX_CONF} << 'EOF'
-$(cat /tmp/nginx.conf)
-EOF"
+)"
+  local ws_map_content
+  # shellcheck disable=SC2016  # nginx-Variablen ($http_upgrade) sollen literal bleiben
+  ws_map_content='map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ""      close;
+}'
+  write_in_ct "/etc/nginx/conf.d/00-websocket-upgrade.conf" "${ws_map_content}"
+  write_in_ct "${NGINX_CONF}" "${nginx_content}"
   run_in_ct "ln -sf ${NGINX_CONF} ${NGINX_ENABLED}"
   run_in_ct "rm -f /etc/nginx/sites-enabled/default"
-  run_in_ct "nginx -t && systemctl reload nginx"
-  ok "nginx konfiguriert & geladen"
+  run_in_ct "nginx -t"
+  run_in_ct "systemctl enable --now nginx"
+  run_in_ct "systemctl reload nginx"
+  ok "nginx konfiguriert"
 
-  # 12. systemd-Unit installieren
+  # ── systemd-Unit ───────────────────────────────────────────────────
   log "Installiere systemd-Unit..."
-  cat > /tmp/inbox-zero.service <<'SERVICEEOF'
+  local service_content
+  service_content="$(cat <<'SERVICEEOF'
 [Unit]
 Description=Inbox Zero (Docker Compose)
 Documentation=https://github.com/elie222/inbox-zero
@@ -465,17 +624,13 @@ Wants=network-online.target
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=/opt/inbox-zero
-ExecStart=/usr/bin/docker compose up -d
+ExecStart=/usr/bin/docker compose up -d --remove-orphans
 ExecStop=/usr/bin/docker compose down
 ExecReload=/usr/bin/docker compose up -d --force-recreate
-TimeoutStartSec=180
-TimeoutStopSec=60
+TimeoutStartSec=600
+TimeoutStopSec=120
 Restart=on-failure
-RestartSec=10
-StartLimitIntervalSec=60
-StartLimitBurst=3
-
-# Logging
+RestartSec=15
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=inbox-zero
@@ -483,97 +638,83 @@ SyslogIdentifier=inbox-zero
 [Install]
 WantedBy=multi-user.target
 SERVICEEOF
-
-  run_in_ct "cat > ${SERVICE_FILE} << 'EOF'
-$(cat /tmp/inbox-zero.service)
-EOF"
+)"
+  write_in_ct "${SERVICE_FILE}" "${service_content}"
   run_in_ct "systemctl daemon-reload"
   run_in_ct "systemctl enable ${SERVICE_NAME}"
-  ok "systemd-Unit installiert & aktiviert"
+  ok "systemd-Unit aktiviert (Auto-Start bei Boot)"
 
-  # 13. Services starten
-  log "Starte Inbox Zero Stack..."
+  # ── Start ──────────────────────────────────────────────────────────
+  log "Ziehe Images & starte Stack (kann einige Minuten dauern)..."
+  run_in_ct "cd ${APP_DIR} && docker compose pull"
   run_in_ct "systemctl start ${SERVICE_NAME}"
 
-  # 14. Verifikation
-  log "Führe Verifikation durch..."
-  local max_wait=180
-  local waited=0
-  local healthy=false
-
-  while (( waited < max_wait )); do
-    if run_in_ct "systemctl is-active --quiet ${SERVICE_NAME}" 2>/dev/null; then
-      if run_in_ct "curl -fsS --max-time 5 http://localhost:${PORT}/api/health" 2>/dev/null; then
-        healthy=true
-        break
-      fi
-    fi
-    sleep 5
-    ((waited += 5))
-    log "Warte auf gesunde Services... (${waited}/${max_wait}s)"
-  done
-
-  if [[ "${healthy}" != "true" ]]; then
-    err "Verifikation fehlgeschlagen nach ${max_wait}s"
-    err "--- Service Status ---"
-    run_in_ct "systemctl status ${SERVICE_NAME} --no-pager -l" || true
-    err "--- Docker Compose Logs ---"
-    run_in_ct "cd ${APP_DIR} && docker compose logs --tail=100" || true
-    err "--- nginx Logs ---"
-    run_in_ct "journalctl -u nginx --no-pager -n 50" || true
-    die "Installation unvollständig – siehe Logs oben"
+  # ── Verifikation (nginx UND echte App — Migrationszeit eingerechnet) ──
+  if ! wait_for_health 600; then
+    err "═══════════ FEHLERDIAGNOSE ═══════════"
+    err "--- systemctl status ${SERVICE_NAME} ---"
+    pct exec "${CT_ID}" -- systemctl status "${SERVICE_NAME}" --no-pager -l 2>&1 || true
+    err "--- docker compose ps ---"
+    pct exec "${CT_ID}" -- bash -c "cd ${APP_DIR} && docker compose ps" 2>&1 || true
+    err "--- docker compose logs (letzte 120 Zeilen) ---"
+    pct exec "${CT_ID}" -- bash -c "cd ${APP_DIR} && docker compose logs --tail=120" 2>&1 || true
+    err "--- nginx error.log ---"
+    pct exec "${CT_ID}" -- tail -n 40 /var/log/nginx/error.log 2>&1 || true
+    err "--- Container-Ressourcen ---"
+    pct exec "${CT_ID}" -- bash -c "docker stats --no-stream" 2>&1 || true
+    err "═══════════════════════════════════════"
+    die "Installation unvollständig — siehe Diagnose oben."
   fi
 
-  ok "Alle Services laufen & Healthcheck erfolgreich!"
+  ok "Healthcheck erfolgreich!"
 
-  # 15. CT-IP ermitteln & finales Output
-  local ct_ip
-  ct_ip=$(pct exec "${CT_ID}" -- hostname -I | awk '{print $1}')
-
+  # ── Abschluss ──────────────────────────────────────────────────────
   log "═══════════════════════════════════════════"
-  ok "INSTALLATION ERFOLGREICH ABGESCHLOSSEN"
+  echo -e "${GREEN}✅ INSTALLATION ERFOLGREICH${NC}"
   log "═══════════════════════════════════════════"
   echo
-  echo -e "${GREEN}Container:${NC}     ${HOSTNAME} (CT-ID: ${CT_ID})"
-  echo -e "${GREEN}IP-Adresse:${NC}    ${ct_ip}"
-  echo -e "${GREEN}Web-UI:${NC}        http://${ct_ip}:${PORT}/"
-  echo -e "${GREEN}Root-Passwort:${NC} ${ct_password}"
+  echo -e "  ${GREEN}Container:${NC}      ${CT_HOSTNAME}  (CT-ID: ${CT_ID})"
+  echo -e "  ${GREEN}IP-Adresse:${NC}     ${ip}"
+  echo -e "  ${GREEN}Web-UI:${NC}         ${base_url}/"
+  echo -e "  ${GREEN}Root-Passwort:${NC}  ${ct_password}"
   echo
-  echo -e "${YELLOW}⚠  NÄCHSTE SCHRITTE (einmalig):${NC}"
-  echo "  1. OAuth-Credentials eintragen:"
-  echo "     pct exec ${CT_ID} -- nano /opt/inbox-zero/.env"
-  echo "     → GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET"
-  echo "     → MICROSOFT_CLIENT_ID / MICROSOFT_CLIENT_SECRET"
-  echo "  2. Service neu starten:"
-  echo "     pct exec ${CT_ID} -- systemctl restart inbox-zero"
-  echo "  3. Web-UI aufrufen & Gmail/Outlook verbinden:"
-  echo "     http://${ct_ip}:${PORT}/"
+  echo -e "${YELLOW}⚠  NÄCHSTE SCHRITTE (einmalig, sonst keine Anmeldung möglich):${NC}"
   echo
-  echo -e "${BLUE}Update:${NC}    pct exec ${CT_ID} -- cd /opt/inbox-zero && git pull && systemctl restart inbox-zero"
-  echo -e "${BLUE}Uninstall:${NC} pct stop ${CT_ID} && pct destroy ${CT_ID}"
+  echo "  1) Konfiguration öffnen:"
+  echo "     pct exec ${CT_ID} -- nano ${ENV_FILE}"
   echo
-  log "Einzeiler für Update (später):"
-  echo "  bash -c \"\$(wget -qLO - ${REPO_RAW_BASE}/install/inbox-zero.sh)\" CT_ID=${CT_ID}"
+  echo "  2) OAuth eintragen (mindestens einer):"
+  echo "     GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET"
+  echo "       → Redirect URI: ${base_url}/api/auth/callback/google"
+  echo "     MICROSOFT_CLIENT_ID / MICROSOFT_CLIENT_SECRET"
+  echo "       → Redirect URI: ${base_url}/api/auth/callback/microsoft"
+  echo
+  echo "  3) KI-Provider eintragen (Pflicht für KI-Features):"
+  echo "     LLM_API_KEY=...   (OpenRouter / OpenAI / Anthropic / Ollama)"
+  echo
+  echo "  4) Neustarten:"
+  echo "     pct exec ${CT_ID} -- systemctl restart ${SERVICE_NAME}"
+  echo
+  echo "  5) Browser öffnen: ${base_url}/"
+  echo
+  echo -e "${BLUE}Update:${NC}     UPDATE=1 CT_ID=${CT_ID} bash -c \"\$(wget -qLO - ${REPO_RAW_BASE}/install/inbox-zero.sh)\""
+  echo -e "${BLUE}Logs:${NC}       pct exec ${CT_ID} -- journalctl -u ${SERVICE_NAME} -f"
+  echo -e "${BLUE}Uninstall:${NC}  pct stop ${CT_ID} && pct destroy ${CT_ID} --purge"
+  echo
 }
 
 # ═══════════════════════════════════════════════════════════════════════
 # ENTRYPOINT
 # ═══════════════════════════════════════════════════════════════════════
 
-# Erkennung: direkt ausgeführt (./script.sh) ODER via bash -c "$(wget ...)"
-# Bei bash -c ist BASH_SOURCE leer (#BASH_SOURCE=0), $0="bash"
-# Bei source ./script.sh ist #BASH_SOURCE > 1
-# Wir führen main aus, wenn NICHT gesourced wird
+# Nur bei direkter Ausführung ODER via bash -c (BASH_SOURCE leer) starten.
+# Bei "source script.sh" (Harness) NICHT starten.
 if [[ "${#BASH_SOURCE[@]}" -eq 0 ]] || [[ "${#BASH_SOURCE[@]}" -eq 1 && "${BASH_SOURCE[0]}" == "${0}" ]]; then
-  # Root-Check
-  if [[ $EUID -ne 0 ]]; then
-    die "Bitte als root ausführen (sudo/bash auf Proxmox-Host)"
+  if [[ ${EUID} -ne 0 ]]; then
+    die "Bitte als root auf dem Proxmox-VE-Host ausführen."
   fi
-
-  # Proxmox-Check
-  if ! command -v pct >/dev/null 2>&1; then
-    die "pct nicht gefunden – läuft dies auf einem Proxmox VE Host?"
+  if ! command -v pct >/dev/null 2>&1 || ! command -v pvesm >/dev/null 2>&1; then
+    die "pct/pvesm nicht gefunden — dies ist kein Proxmox-VE-Host. (Check: grep -i proxmox /etc/os-release)"
   fi
-
   main "$@"
 fi
