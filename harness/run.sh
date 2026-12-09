@@ -74,7 +74,7 @@ test_variables() {
   [[ "${out}" == *"PORT=80"* ]]                    && ok "PORT=80"                   || fail "PORT falsch"
   [[ "${out}" == *"APP_PORT=3000"* ]]              && ok "APP_PORT=3000"             || fail "APP_PORT falsch"
   [[ "${out}" == *"UPDATE=0"* ]]                   && ok "UPDATE=0"                  || fail "UPDATE falsch"
-  [[ "${out}" == *"APP_VERSION=1.3.0"* ]]          && ok "APP_VERSION=1.3.0"          || fail "APP_VERSION falsch"
+  [[ "${out}" == *"APP_VERSION=1.3.1"* ]]          && ok "APP_VERSION=1.3.1"          || fail "APP_VERSION falsch"
   [[ "${out}" == *"HOST_ARCH=amd64"* || "${out}" == *"HOST_ARCH=arm64"* ]] && ok "HOST_ARCH erkannt" || fail "HOST_ARCH fehlt"
   [[ "${out}" == *"HatchetMan111/InboxZeroServer"* ]] && ok "REPO_RAW_BASE korrekt"   || fail "REPO_RAW_BASE falsch"
 }
@@ -190,10 +190,14 @@ test_regression_bugs() {
   assert_has   "BUG13: write_in_ct meldet Fehler laut"       'die "Abbruch beim Schreiben von'
   assert_has   "BUG13: write_in_ct loggt Ziel+Groesse"       'schreibe ${dest}'
   assert_has   "BUG13: Converge/Repair in do_update"         'Converge/Repair: fehlende Teile'
-  assert_has   "BUG13: Docker-Check vor Converge"            'command -v docker'
+  assert_has   "BUG13: Docker-Check vor Converge"            'docker compose version'
   assert_has   "BUG13: do_update zieht nginx nach"           'write_nginx_config'
   assert_has   "BUG13: do_update zieht systemd nach"         'write_systemd_unit'
   assert_has   "BUG13: DEBUG=1 aktiviert Trace"              'DEBUG:-0'
+
+  # BUG 14: pct exec startet keine Shell - "command -v" (Builtin) schlaegt immer fehl
+  assert_hasnt "BUG14: kein pct exec -- command -v mehr"      'pct exec "${CT_ID}" -- command -v docker'
+  assert_has   "BUG14: Docker-Check via docker compose"      'exec "${CT_ID}" -- docker compose version'
 }
 
 test_ct_creation() {

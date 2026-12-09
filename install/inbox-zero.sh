@@ -38,7 +38,7 @@ set -euo pipefail
 
 # shellcheck disable=SC2034
 APP="inbox-zero"
-APP_VERSION="1.3.0"
+APP_VERSION="1.3.1"
 REPO_RAW_BASE="https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main"
 
 # Host-/Template-Architektur erkennen (amd64 ist Standard, arm64 zukunftssicher)
@@ -538,7 +538,8 @@ do_update() {
 
   # Converge/Repair: fehlende Teile einer abgebrochenen Erstinstallation
   # (nginx/systemd) werden hier nachgezogen — kein Neuinstall noetig.
-  pct exec "${CT_ID}" -- command -v docker >/dev/null 2>&1 \
+  # ACHTUNG: pct exec startet KEINE Shell — "command -v" (Builtin) wuerde immer fehlschlagen!
+  pct exec "${CT_ID}" -- docker compose version >/dev/null 2>&1 \
     || die "Docker fehlt in CT ${CT_ID} — unvollstaendige Erstinstallation? Bitte zerstoeren (pct destroy ${CT_ID}) und frisch installieren."
   write_nginx_config
   write_systemd_unit
