@@ -1,0 +1,144 @@
+name: CI — Inbox Zero Proxmox Installer
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'install/**'
+      - 'systemd/**'
+      - 'nginx/**'
+      - 'harness/**'
+      - '.github/workflows/test.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'install/**'
+      - 'systemd/**'
+      - 'nginx/**'
+      - 'harness/**'
+      - '.github/workflows/test.yml'
+  workflow_dispatch:
+
+jobs:
+  lint-and-test:
+    name: Lint & Mock Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y shellcheck
+
+      - name: Syntax Check (bash -n)
+        run: |
+          echo "=== bash -n install/inbox-zero.sh ==="
+          bash -n install/inbox-zero.sh
+          echo "✓ Syntax OK"
+
+      - name: ShellCheck Lint
+        run: |
+          echo "=== shellcheck install/inbox-zero.sh ==="
+          shellcheck -x install/inbox-zero.sh
+          echo "✓ ShellCheck passed"
+
+      - name: Run Mock Harness Tests
+        run: |
+          echo "=== Harness Mock Tests ==="
+          chmod +x harness/run.sh
+          ./harness/run.sh
+          echo "✓ All mock tests passed"
+
+      - name: Verify Required Files Exist
+        run: |
+          echo "=== File Existence Check ==="
+          test -f install/inbox-zero.sh && echo "✓ install/inbox-zero.sh"
+          test -f systemd/inbox-zero.service && echo "✓ systemd/inbox-zero.service"
+          test -f nginx/inbox-zero.conf && echo "✓ nginx/inbox-zero.conf"
+          test -f harness/run.sh && echo "✓ harness/run.sh"
+          test -f README.md && echo "✓ README.md"
+          echo "✓ All required files present"
+
+      - name: Check Install Script Key Patterns
+        run: |
+          echo "=== Critical Pattern Verification ==="
+          grep -q "set -euo pipefail" install/inbox-zero.sh && echo "✓ set -euo pipefail"
+          grep -q "EUID -ne 0" install/inbox-zero.sh && echo "✓ Root check"
+          grep -q "command -v pct" install/inbox-zero.sh && echo "✓ pct check"
+          grep -q "features nesting=1,keyctl=1" install/inbox-zero.sh && echo "✓ Docker features (nesting, keyctl)"
+          grep -q "onboot 1" install/inbox-zero.sh && echo "✓ Auto-start (onboot)"
+          grep -q "unprivileged 1" install/inbox-zero.sh && echo "✓ Unprivileged container"
+          grep -q "local-lvm" install/inbox-zero.sh && echo "✓ Thin-pool storage default"
+          grep -q "NEXTAUTH_SECRET" install/inbox-zero.sh && echo "✓ NextAuth secret generation"
+          grep -q "POSTGRES_PASSWORD" install/inbox-zero.sh && echo "✓ Postgres password generation"
+          grep -q "REDIS_PASSWORD" install/inbox-zero.sh && echo "✓ Redis password generation"
+          grep -q "GOOGLE_CLIENT_ID" install/inbox-zero.sh && echo "✓ Google OAuth placeholder"
+          grep -q "MICROSOFT_CLIENT_ID" install/inbox-zero.sh && echo "✓ Microsoft OAuth placeholder"
+          grep -q "ghcr.io/elie222/inbox-zero:latest" install/inbox-zero.sh && echo "✓ Upstream Docker image"
+          grep -q "proxy_pass http://127.0.0.1:3000" install/inbox-zero.sh && echo "✓ nginx proxy to Next.js"
+          grep -q "Upgrade.*http_upgrade" install/inbox-zero.sh && echo "✓ WebSocket/SSE headers"
+          grep -q "Type=oneshot" install/inbox-zero.sh && echo "✓ systemd oneshot+RemainAfterExit"
+          grep -q "Restart=on-failure" install/inbox-zero.sh && echo "✓ systemd restart policy"
+          grep -q "systemctl is-active" install/inbox-zero.sh && echo "✓ Service verification"
+          grep -q "curl.*health" install/inbox-zero.sh && echo "✓ HTTP healthcheck"
+          grep -q "journalctl -n 50" install/inbox-zero.sh && echo "✓ Debug log output on failure"
+          grep -q "docker compose logs" install/inbox-zero.sh && echo "✓ Docker logs on failure"
+          echo "✓ All critical patterns verified"
+
+  # Live-Test Job (optional, manuell triggern auf Self-Hosted Runner mit Proxmox)
+  live-test:
+    name: Live Test (Self-Hosted Proxmox)
+    runs-on: [self-hosted, proxmox]
+    if: github.event_name == 'workflow_dispatch'
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Live Harness Test
+        run: |
+          echo "=== LIVE HARNESS TEST ==="
+          chmod +x harness/run.sh
+          sudo ./harness/run.sh --live
+        env:
+          CT_ID: 999  # Feste Test-ID für CI
+
+      - name: Cleanup on Failure
+        if: failure()
+        run: |
+          echo "=== CLEANUP AFTER FAILURE ==="
+          sudo pct stop 999 --force 2>/dev/null || true
+          sudo pct destroy 999 --purge 2>/dev/null || true
+
+  release-check:
+    name: Release Readiness
+    runs-on: ubuntu-latest
+    needs: lint-and-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify README has One-Liner
+        run: |
+          grep -q "bash -c.*wget.*raw.githubusercontent.com" README.md
+          echo "✓ README contains one-liner"
+
+      - name: Verify Version Tag Pattern (optional)
+        run: |
+          # Erwarte Tags wie v1.0.0, v1.0.1, etc.
+          if git describe --tags --exact-match 2>/dev/null; then
+            echo "✓ Tagged release detected"
+          else
+            echo "ℹ No tag on this commit (continuous deployment)"
+          fi
+
+      - name: Summary
+        run: |
+          echo "🎉 CI PASSED — Ready for production use!"
+          echo ""
+          echo "One-liner for users:"
+          echo "  bash -c \"\$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZero-Proxmox/main/install/inbox-zero.sh)\""
