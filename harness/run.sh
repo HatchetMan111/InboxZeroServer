@@ -74,7 +74,7 @@ test_variables() {
   [[ "${out}" == *"PORT=80"* ]]                    && ok "PORT=80"                   || fail "PORT falsch"
   [[ "${out}" == *"APP_PORT=3000"* ]]              && ok "APP_PORT=3000"             || fail "APP_PORT falsch"
   [[ "${out}" == *"UPDATE=0"* ]]                   && ok "UPDATE=0"                  || fail "UPDATE falsch"
-  [[ "${out}" == *"APP_VERSION=1.1.1"* ]]          && ok "APP_VERSION=1.1.1"          || fail "APP_VERSION falsch"
+  [[ "${out}" == *"APP_VERSION=1.2.0"* ]]          && ok "APP_VERSION=1.2.0"          || fail "APP_VERSION falsch"
   [[ "${out}" == *"HOST_ARCH=amd64"* || "${out}" == *"HOST_ARCH=arm64"* ]] && ok "HOST_ARCH erkannt" || fail "HOST_ARCH fehlt"
   [[ "${out}" == *"HatchetMan111/InboxZeroServer"* ]] && ok "REPO_RAW_BASE korrekt"   || fail "REPO_RAW_BASE falsch"
 }
@@ -163,6 +163,18 @@ test_regression_bugs() {
   assert_has   "BUG10: Template-Capture mit tail -1"        'template=$(detect_template "${tpl_storage}" | tail -1)'
   assert_has   "BUG10: Template-Basename-Guard"             'template="$(basename "${template}")"'
   assert_hasnt "BUG10: kein ungeschuetzter Template-Capture" 'template=$(detect_template "${tpl_storage}")'
+
+  # BUG 11: Upstream env.ts verlangt Pflichtwerte (min 1) - leere .env -> App tot
+  assert_has   "BUG11: GOOGLE_CLIENT_ID-Platzhalter"       "GOOGLE_CLIENT_ID=REPLACE_ME_SET_GOOGLE_CLIENT_ID_IN_ENV"
+  assert_has   "BUG11: GOOGLE_CLIENT_SECRET-Platzhalter"   "GOOGLE_CLIENT_SECRET=REPLACE_ME_SET_GOOGLE_CLIENT_SECRET_IN_ENV"
+  assert_has   "BUG11: GOOGLE_PUBSUB_TOPIC_NAME gesetzt"   "GOOGLE_PUBSUB_TOPIC_NAME=projects/placeholder/topics/inbox-zero"
+  assert_has   "BUG11: NODE_ENV=production im Compose"     "NODE_ENV: production"
+  assert_has   "BUG11: ensure_env_defaults() existiert"    'ensure_env_defaults()'
+  assert_has   "BUG11: set_kv nutzt grep -qE (ERE!)"       'grep -qE'
+  assert_has   "BUG11: do_update repariert Env"            'ensure_env_defaults "${upd_base}"'
+  assert_has   "BUG11: do_update schreibt Compose neu"     'write_compose_file'
+  if grep -qE '^GOOGLE_CLIENT_ID=$' "${INSTALL_SCRIPT}"; then fail "BUG11: GOOGLE_CLIENT_ID wieder leer im Template"; else ok "BUG11: kein leeres GOOGLE_CLIENT_ID im Template"; fi
+  if grep -qE '^DEFAULT_LLMS=' "${INSTALL_SCRIPT}"; then ok "BUG11: DEFAULT_LLMS aktiv vorbelegt"; else fail "BUG11: DEFAULT_LLMS fehlt"; fi
 }
 
 test_ct_creation() {

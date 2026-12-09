@@ -37,7 +37,7 @@ set -euo pipefail
 
 # shellcheck disable=SC2034
 APP="inbox-zero"
-APP_VERSION="1.1.1"
+APP_VERSION="1.2.0"
 REPO_RAW_BASE="https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main"
 
 # Host-/Template-Architektur erkennen (amd64 ist Standard, arm64 zukunftssicher)
@@ -262,6 +262,136 @@ wait_for_health() {
   return 1
 }
 
+# ── docker-compose.yml schreiben (Upstream-Struktur, fuer Install + Update) ──
+write_compose_file() {
+log "Schreibe docker-compose.yml..."
+local compose_content
+compose_content="$(cat <<'COMPOSEEOF'
+name: inbox-zero
+
+services:
+  db:
+    image: postgres:16
+    container_name: inbox-zero-db
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-inboxzero}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - database-data:/var/lib/postgresql/data/
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - inbox-zero-network
+
+  redis:
+    image: redis:7
+    container_name: inbox-zero-redis
+    restart: always
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - inbox-zero-network
+
+  serverless-redis-http:
+    image: hiett/serverless-redis-http:latest
+    container_name: inbox-zero-redis-http
+    restart: always
+    environment:
+      SRH_MODE: env
+      SRH_TOKEN: ${REDIS_HTTP_TOKEN}
+      SRH_CONNECTION_STRING: "redis://redis:6379"
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - inbox-zero-network
+
+  web:
+    image: ghcr.io/elie222/inbox-zero:latest
+    container_name: inbox-zero-web
+    pull_policy: always
+    restart: always
+    env_file:
+      - .env
+    environment:
+      # Interne Service-DNS-Namen (überschreiben evtl. Host-Werte aus .env)
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-inboxzero}?schema=public
+      DIRECT_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-inboxzero}?schema=public
+      REDIS_HTTP_URL: http://serverless-redis-http:80
+      INTERNAL_API_URL: http://web:3000
+      NODE_ENV: production
+    depends_on:
+      db:
+        condition: service_healthy
+      serverless-redis-http:
+        condition: service_started
+    ports:
+      # Nur loopback — nginx proxyt von außen
+      - "127.0.0.1:__APP_PORT__:3000"
+    networks:
+      - inbox-zero-network
+
+volumes:
+  database-data:
+  redis-data:
+
+networks:
+  inbox-zero-network:
+COMPOSEEOF
+)"
+compose_content="${compose_content//__APP_PORT__/${APP_PORT}}"
+write_in_ct "${COMPOSE_FILE}" "${compose_content}"
+ok "docker-compose.yml erstellt"
+}
+
+
+# ── Pflicht-Env-Variablen sicherstellen/reparieren ─────────────────────
+# Upstream (apps/web/env.ts) verlangt min(1): GOOGLE_CLIENT_ID/SECRET,
+# GOOGLE_PUBSUB_TOPIC_NAME, DEFAULT_LLMS. Leere Werte -> App startet nicht
+# ("Invalid environment variables" bei jedem Request).
+# Echte, bereits gesetzte Werte bleiben unveraendert erhalten.
+ensure_env_defaults() {
+  local base="$1"
+  log "Pruefe/repariere Pflicht-Env-Variablen in ${ENV_FILE}..."
+  run_in_ct "
+    set -e
+    f='${ENV_FILE}'
+    gen_tok() { openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+    set_kv() {
+      local k=\$1 v=\$2
+      if grep -qE \"^\${k}=.+\" \"\$f\"; then return 0; fi
+      if grep -q \"^\${k}=\" \"\$f\"; then sed -i \"s|^\${k}=.*|\${k}=\${v}|\" \"\$f\";
+      else printf '%s=%s\n' \"\$k\" \"\$v\" >> \"\$f\"; fi
+    }
+    force_kv() {
+      local k=\$1 v=\$2
+      if grep -q \"^\${k}=\" \"\$f\"; then sed -i \"s|^\${k}=.*|\${k}=\${v}|\" \"\$f\";
+      else printf '%s=%s\n' \"\$k\" \"\$v\" >> \"\$f\"; fi
+    }
+    set_kv GOOGLE_CLIENT_ID 'REPLACE_ME_SET_GOOGLE_CLIENT_ID_IN_ENV'
+    set_kv GOOGLE_CLIENT_SECRET 'REPLACE_ME_SET_GOOGLE_CLIENT_SECRET_IN_ENV'
+    set_kv GOOGLE_PUBSUB_TOPIC_NAME 'projects/placeholder/topics/inbox-zero'
+    set_kv GOOGLE_PUBSUB_VERIFICATION_TOKEN \"\$(gen_tok)\"
+    set_kv DEFAULT_LLMS 'openrouter:anthropic/claude-sonnet-4.5'
+    set_kv EMAIL_ENCRYPT_SECRET \"\$(gen_tok)\"
+    set_kv EMAIL_ENCRYPT_SALT \"\$(gen_tok)\"
+    set_kv INTERNAL_API_KEY \"\$(gen_tok)\"
+    force_kv NEXT_PUBLIC_BASE_URL '${base}'
+  "
+  run_in_ct "chmod 600 ${ENV_FILE} && grep -qE '^GOOGLE_CLIENT_ID=.+' ${ENV_FILE} && grep -qE '^GOOGLE_CLIENT_SECRET=.+' ${ENV_FILE} && grep -qE '^GOOGLE_PUBSUB_TOPIC_NAME=.+' ${ENV_FILE} && grep -qE '^DEFAULT_LLMS=.+' ${ENV_FILE}"
+  ok "Pflicht-Env-Variablen vorhanden (Platzhalter bis echte Keys eingetragen sind)"
+}
+
 # ═══════════════════════════════════════════════════════════════════════
 # UPDATE-MODUS
 # ═══════════════════════════════════════════════════════════════════════
@@ -273,6 +403,24 @@ do_update() {
 
   pct status "${CT_ID}" >/dev/null 2>&1 || die "CT ${CT_ID} existiert nicht."
   verify_ct_started
+
+  # Reparatur: Compose neu schreiben + Pflicht-Env-Variablen heilen
+  # (fixt z. B. CTs aus aelteren Installer-Versionen mit leerem GOOGLE_CLIENT_ID)
+  local upd_ip upd_base
+  upd_ip=$(ct_ip)
+  [[ -n "${upd_ip}" ]] || die "CT ${CT_ID}: keine IPv4-Adresse ermittelt — bitte Base-URL manuell in ${ENV_FILE} setzen"
+  upd_base="http://${upd_ip}"
+  [[ "${PORT}" != "80" ]] && upd_base="http://${upd_ip}:${PORT}"
+  if pct exec "${CT_ID}" -- test -f "${COMPOSE_FILE}" >/dev/null 2>&1; then
+    write_compose_file
+  else
+    warn "Keine bestehende docker-compose.yml gefunden — ueberspringe Compose-Neuschreiben"
+  fi
+  if pct exec "${CT_ID}" -- test -f "${ENV_FILE}" >/dev/null 2>&1; then
+    ensure_env_defaults "${upd_base}"
+  else
+    warn "Keine bestehende .env gefunden — ueberspringe Env-Reparatur (bitte manuell pruefen)"
+  fi
 
   run_in_ct "docker compose -f ${COMPOSE_FILE} pull"
   run_in_ct "systemctl restart ${SERVICE_NAME}"
@@ -404,6 +552,7 @@ main() {
   api_key_salt="$(gen_hex32)"
   cron_secret="$(gen_hex32)"
   redis_http_token="$(gen_hex32)"
+  pubsub_token="$(gen_hex32)"
 
   # ── .env schreiben (Upstream-Variablen!) ───────────────────────────
   log "Schreibe .env (Secrets auto-generiert)..."
@@ -444,8 +593,10 @@ NEXT_PUBLIC_BYPASS_PREMIUM_CHECKS=true
 # =============================================================================
 # Google (Gmail) — https://console.cloud.google.com/apis/credentials
 #   Redirect URI: ${base_url}/api/auth/callback/google
-GOOGLE_CLIENT_ID=
-GOOGLE_CLIENT_SECRET=
+GOOGLE_CLIENT_ID=REPLACE_ME_SET_GOOGLE_CLIENT_ID_IN_ENV
+GOOGLE_CLIENT_SECRET=REPLACE_ME_SET_GOOGLE_CLIENT_SECRET_IN_ENV
+GOOGLE_PUBSUB_TOPIC_NAME=projects/placeholder/topics/inbox-zero
+GOOGLE_PUBSUB_VERIFICATION_TOKEN=${pubsub_token}
 
 # Microsoft (Outlook/365) — https://portal.azure.com → App registrations
 #   Redirect URI: ${base_url}/api/auth/callback/microsoft
@@ -463,6 +614,8 @@ MICROSOFT_TENANT_ID=
 # Beispiel OpenAI:
 #   LLM_API_KEY=sk-...
 #   DEFAULT_LLMS=openai:gpt-4o-mini
+# (DEFAULT_LLMS ist Pflicht und vorbelegt — bei anderem Provider oben anpassen)
+DEFAULT_LLMS=openrouter:anthropic/claude-sonnet-4.5
 LLM_API_KEY=
 
 # Optional: lokales Ollama (kein Cloud-Zwang)
@@ -472,96 +625,10 @@ ENVEOF
 )"
   write_in_ct "${ENV_FILE}" "${env_content}"
   run_in_ct "chmod 600 ${ENV_FILE}"
+  ensure_env_defaults "${base_url}"
   ok ".env erstellt"
 
-  # ── docker-compose.yml (Upstream-Struktur) ─────────────────────────
-  log "Schreibe docker-compose.yml..."
-  local compose_content
-  compose_content="$(cat <<'COMPOSEEOF'
-name: inbox-zero
-
-services:
-  db:
-    image: postgres:16
-    container_name: inbox-zero-db
-    restart: always
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_DB: ${POSTGRES_DB:-inboxzero}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-    volumes:
-      - database-data:/var/lib/postgresql/data/
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-    networks:
-      - inbox-zero-network
-
-  redis:
-    image: redis:7
-    container_name: inbox-zero-redis
-    restart: always
-    volumes:
-      - redis-data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-    networks:
-      - inbox-zero-network
-
-  serverless-redis-http:
-    image: hiett/serverless-redis-http:latest
-    container_name: inbox-zero-redis-http
-    restart: always
-    environment:
-      SRH_MODE: env
-      SRH_TOKEN: ${REDIS_HTTP_TOKEN}
-      SRH_CONNECTION_STRING: "redis://redis:6379"
-    depends_on:
-      redis:
-        condition: service_healthy
-    networks:
-      - inbox-zero-network
-
-  web:
-    image: ghcr.io/elie222/inbox-zero:latest
-    container_name: inbox-zero-web
-    pull_policy: always
-    restart: always
-    env_file:
-      - .env
-    environment:
-      # Interne Service-DNS-Namen (überschreiben evtl. Host-Werte aus .env)
-      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-inboxzero}?schema=public
-      DIRECT_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-inboxzero}?schema=public
-      REDIS_HTTP_URL: http://serverless-redis-http:80
-      INTERNAL_API_URL: http://web:3000
-    depends_on:
-      db:
-        condition: service_healthy
-      serverless-redis-http:
-        condition: service_started
-    ports:
-      # Nur loopback — nginx proxyt von außen
-      - "127.0.0.1:__APP_PORT__:3000"
-    networks:
-      - inbox-zero-network
-
-volumes:
-  database-data:
-  redis-data:
-
-networks:
-  inbox-zero-network:
-COMPOSEEOF
-)"
-  compose_content="${compose_content//__APP_PORT__/${APP_PORT}}"
-  write_in_ct "${COMPOSE_FILE}" "${compose_content}"
-  ok "docker-compose.yml erstellt"
+  write_compose_file
 
   # ── nginx ──────────────────────────────────────────────────────────
   log "Konfiguriere nginx..."

@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![ShellCheck](https://img.shields.io/badge/ShellCheck-passing-brightgreen)](https://www.shellcheck.net/)
 [![Harness](https://img.shields.io/badge/Harness-100%25_passing-brightgreen)](harness/run.sh)
-[![Version](https://img.shields.io/badge/Installer-v1.1.1-blue)](install/inbox-zero.sh)
+[![Version](https://img.shields.io/badge/Installer-v1.2.0-blue)](install/inbox-zero.sh)
 
 > **Community-Scripts-konformer Einzeiler-Installer** für [Inbox Zero](https://github.com/elie222/inbox-zero) (elie222/inbox-zero) als Docker-in-LXC auf Proxmox VE.
 
@@ -58,6 +58,9 @@ Der Installer gibt am Ende die CT-IP aus (z. B. `10.120.1.42`). Dann:
 
 ```bash
 # 1. OAuth- UND KI-Credentials eintragen (Google/Microsoft + LLM-Key)
+#    Hinweis: Für GOOGLE_CLIENT_ID/SECRET, GOOGLE_PUBSUB_TOPIC_NAME und
+#    DEFAULT_LLMS stehen Platzhalter in der .env, damit die App startet.
+#    Erst mit echten Werten funktionieren Login + KI-Features.
 pct exec <CT_ID> -- nano /opt/inbox-zero/.env
 # Trage ein:
 # GOOGLE_CLIENT_ID=...            (oder Microsoft)
@@ -119,6 +122,10 @@ pct exec <CT_ID> -- systemctl restart inbox-zero
 ```bash
 # Einzeiler im UPDATE-Modus (Variablen VOR dem Befehl setzen!)
 UPDATE=1 CT_ID=<DEINE_CT_ID> bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main/install/inbox-zero.sh)"
+
+# Der UPDATE-Modus repariert auch bestehende Installationen: Er schreibt die
+# docker-compose.yml neu und setzt fehlende Pflicht-Env-Variablen auf
+# Platzhalter (echte, bereits eingetragene Werte bleiben unverändert).
 
 # Oder manuell im CT:
 pct exec <CT_ID> -- bash -c 'cd /opt/inbox-zero && docker compose pull'
