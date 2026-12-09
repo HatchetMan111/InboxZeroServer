@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![ShellCheck](https://img.shields.io/badge/ShellCheck-passing-brightgreen)](https://www.shellcheck.net/)
 [![Harness](https://img.shields.io/badge/Harness-100%25_passing-brightgreen)](harness/run.sh)
-[![Version](https://img.shields.io/badge/Installer-v1.2.1-blue)](install/inbox-zero.sh)
+[![Version](https://img.shields.io/badge/Installer-v1.3.0-blue)](install/inbox-zero.sh)
 
 > **Community-Scripts-konformer Einzeiler-Installer** für [Inbox Zero](https://github.com/elie222/inbox-zero) (elie222/inbox-zero) als Docker-in-LXC auf Proxmox VE.
 
@@ -126,6 +126,10 @@ UPDATE=1 CT_ID=<DEINE_CT_ID> bash -c "$(wget -qLO - https://raw.githubuserconten
 # Der UPDATE-Modus repariert auch bestehende Installationen: Er schreibt die
 # docker-compose.yml neu und setzt fehlende Pflicht-Env-Variablen auf
 # Platzhalter (echte, bereits eingetragene Werte bleiben unverändert).
+# Er stellt auch abgebrochene Erstinstallationen fertig (nginx + systemd
+# werden nachgezogen) — vorher prueft er per Identitaets-Guard, dass die
+# CT wirklich ein Inbox-Zero-CT ist (fremde CTs werden nicht angefasst).
+# Fuer die volle Fehlerkette bei Problemen: DEBUG=1 vor den Einzeiler setzen.
 
 # Oder manuell im CT:
 pct exec <CT_ID> -- bash -c 'cd /opt/inbox-zero && docker compose pull'

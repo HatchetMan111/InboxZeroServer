@@ -23,6 +23,7 @@
 #   PASSWORD=                # Root-PW im CT (leer = generiert)
 #   SSH_KEY=                 # Authorized Key für root@CT
 #   BRIDGE=vmbr0
+#   DEBUG=1              # Trace-Ausgabe (bash -x) fuer die volle Fehlerkette
 #
 # Nach Installation:
 #   1. pct exec <CT_ID> -- nano /opt/inbox-zero/.env   # OAuth + LLM-Keys
@@ -37,7 +38,7 @@ set -euo pipefail
 
 # shellcheck disable=SC2034
 APP="inbox-zero"
-APP_VERSION="1.2.1"
+APP_VERSION="1.3.0"
 REPO_RAW_BASE="https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main"
 
 # Host-/Template-Architektur erkennen (amd64 ist Standard, arm64 zukunftssicher)
@@ -102,10 +103,19 @@ run_in_ct() {
 }
 
 # Schreibt Datei im CT via stdin (robust gegen Sonderzeichen)
+# WICHTIG: Fehler hier laut melden — sonst stirbt das Script per set -e still!
 write_in_ct() {
   local dest="$1"; shift
   local content="$*"
-  printf '%s\n' "${content}" | pct exec "${CT_ID}" -- tee "${dest}" >/dev/null
+  log "CT ${CT_ID}: schreibe ${dest} ($(printf '%s' "${content}" | wc -c) Bytes)"
+  local rc=0
+  printf '%s\n' "${content}" | pct exec "${CT_ID}" -- tee "${dest}" >/dev/null || rc=$?
+  if [[ ${rc} -ne 0 ]]; then
+    err "Datei-Schreiben fehlgeschlagen (Exit ${rc}): ${dest}"
+    pct exec "${CT_ID}" -- ls -ld "$(dirname "${dest}")" 2>&1 || true
+    pct exec "${CT_ID}" -- df -h "$(dirname "${dest}")" 2>&1 || true
+    die "Abbruch beim Schreiben von ${dest} in CT ${CT_ID}"
+  fi
 }
 
 gen_password() { head -c 1024 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 24; }
@@ -392,6 +402,98 @@ ensure_env_defaults() {
   ok "Pflicht-Env-Variablen vorhanden (Platzhalter bis echte Keys eingetragen sind)"
 }
 
+# ── nginx-Config schreiben (fuer Install + Repair) ────────────────────────
+write_nginx_config() {
+  # ── nginx ──────────────────────────────────────────────────────────
+  log "Konfiguriere nginx..."
+  local nginx_content
+  nginx_content="$(cat <<NGINXEOF
+server {
+    listen ${PORT};
+    listen [::]:${PORT};
+    server_name _;
+
+    client_max_body_size 50M;
+    server_tokens off;
+
+    # Healthcheck für Proxmox/Monitoring
+    location = /health {
+        access_log off;
+        add_header Content-Type text/plain;
+        return 200 "healthy\n";
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:${APP_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$connection_upgrade;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+        proxy_buffering off;
+    }
+}
+NGINXEOF
+)"
+  local ws_map_content
+  # shellcheck disable=SC2016  # nginx-Variablen ($http_upgrade) sollen literal bleiben
+  ws_map_content='map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ""      close;
+}'
+  write_in_ct "/etc/nginx/conf.d/00-websocket-upgrade.conf" "${ws_map_content}"
+  write_in_ct "${NGINX_CONF}" "${nginx_content}"
+  run_in_ct "ln -sf ${NGINX_CONF} ${NGINX_ENABLED}"
+  run_in_ct "rm -f /etc/nginx/sites-enabled/default"
+  run_in_ct "nginx -t"
+  run_in_ct "systemctl enable --now nginx"
+  run_in_ct "systemctl reload nginx"
+  ok "nginx konfiguriert"
+}
+
+# ── systemd-Unit schreiben (fuer Install + Repair) ──────────────────────
+write_systemd_unit() {
+  # ── systemd-Unit ───────────────────────────────────────────────────
+  log "Installiere systemd-Unit..."
+  local service_content
+  service_content="$(cat <<'SERVICEEOF'
+[Unit]
+Description=Inbox Zero (Docker Compose)
+Documentation=https://github.com/elie222/inbox-zero
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/inbox-zero
+ExecStart=/usr/bin/docker compose up -d --remove-orphans
+ExecStop=/usr/bin/docker compose down
+ExecReload=/usr/bin/docker compose up -d --force-recreate
+TimeoutStartSec=600
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=15
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=inbox-zero
+
+[Install]
+WantedBy=multi-user.target
+SERVICEEOF
+)"
+  write_in_ct "${SERVICE_FILE}" "${service_content}"
+  run_in_ct "systemctl daemon-reload"
+  run_in_ct "systemctl enable ${SERVICE_NAME}"
+  ok "systemd-Unit aktiviert (Auto-Start bei Boot)"
+}
+
 # ═══════════════════════════════════════════════════════════════════════
 # UPDATE-MODUS
 # ═══════════════════════════════════════════════════════════════════════
@@ -433,6 +535,13 @@ do_update() {
   pct exec "${CT_ID}" -- test -f "${ENV_FILE}" >/dev/null 2>&1 \
     || die ".env fehlt in CT ${CT_ID} (${ENV_FILE}) — bitte pruefen oder frisch installieren."
   ensure_env_defaults "${upd_base}"
+
+  # Converge/Repair: fehlende Teile einer abgebrochenen Erstinstallation
+  # (nginx/systemd) werden hier nachgezogen — kein Neuinstall noetig.
+  pct exec "${CT_ID}" -- command -v docker >/dev/null 2>&1 \
+    || die "Docker fehlt in CT ${CT_ID} — unvollstaendige Erstinstallation? Bitte zerstoeren (pct destroy ${CT_ID}) und frisch installieren."
+  write_nginx_config
+  write_systemd_unit
 
   run_in_ct "docker compose -f ${COMPOSE_FILE} pull"
   run_in_ct "systemctl restart ${SERVICE_NAME}"
@@ -642,91 +751,9 @@ ENVEOF
 
   write_compose_file
 
-  # ── nginx ──────────────────────────────────────────────────────────
-  log "Konfiguriere nginx..."
-  local nginx_content
-  nginx_content="$(cat <<NGINXEOF
-server {
-    listen ${PORT};
-    listen [::]:${PORT};
-    server_name _;
+  write_nginx_config
 
-    client_max_body_size 50M;
-    server_tokens off;
-
-    # Healthcheck für Proxmox/Monitoring
-    location = /health {
-        access_log off;
-        add_header Content-Type text/plain;
-        return 200 "healthy\n";
-    }
-
-    location / {
-        proxy_pass http://127.0.0.1:${APP_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_set_header X-Forwarded-Host \$host;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection \$connection_upgrade;
-        proxy_read_timeout 300s;
-        proxy_send_timeout 300s;
-        proxy_buffering off;
-    }
-}
-NGINXEOF
-)"
-  local ws_map_content
-  # shellcheck disable=SC2016  # nginx-Variablen ($http_upgrade) sollen literal bleiben
-  ws_map_content='map $http_upgrade $connection_upgrade {
-    default upgrade;
-    ""      close;
-}'
-  write_in_ct "/etc/nginx/conf.d/00-websocket-upgrade.conf" "${ws_map_content}"
-  write_in_ct "${NGINX_CONF}" "${nginx_content}"
-  run_in_ct "ln -sf ${NGINX_CONF} ${NGINX_ENABLED}"
-  run_in_ct "rm -f /etc/nginx/sites-enabled/default"
-  run_in_ct "nginx -t"
-  run_in_ct "systemctl enable --now nginx"
-  run_in_ct "systemctl reload nginx"
-  ok "nginx konfiguriert"
-
-  # ── systemd-Unit ───────────────────────────────────────────────────
-  log "Installiere systemd-Unit..."
-  local service_content
-  service_content="$(cat <<'SERVICEEOF'
-[Unit]
-Description=Inbox Zero (Docker Compose)
-Documentation=https://github.com/elie222/inbox-zero
-Requires=docker.service
-After=docker.service network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-WorkingDirectory=/opt/inbox-zero
-ExecStart=/usr/bin/docker compose up -d --remove-orphans
-ExecStop=/usr/bin/docker compose down
-ExecReload=/usr/bin/docker compose up -d --force-recreate
-TimeoutStartSec=600
-TimeoutStopSec=120
-Restart=on-failure
-RestartSec=15
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=inbox-zero
-
-[Install]
-WantedBy=multi-user.target
-SERVICEEOF
-)"
-  write_in_ct "${SERVICE_FILE}" "${service_content}"
-  run_in_ct "systemctl daemon-reload"
-  run_in_ct "systemctl enable ${SERVICE_NAME}"
-  ok "systemd-Unit aktiviert (Auto-Start bei Boot)"
+  write_systemd_unit
 
   # ── Start ──────────────────────────────────────────────────────────
   log "Ziehe Images & starte Stack (kann einige Minuten dauern)..."
@@ -794,6 +821,8 @@ SERVICEEOF
 # Nur bei direkter Ausführung ODER via bash -c (BASH_SOURCE leer) starten.
 # Bei "source script.sh" (Harness) NICHT starten.
 if [[ "${#BASH_SOURCE[@]}" -eq 0 ]] || [[ "${#BASH_SOURCE[@]}" -eq 1 && "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  # DEBUG=1 aktiviert Trace (bash -x-Aequivalent) fuer die volle Fehlerkette
+  [[ "${DEBUG:-0}" == "1" ]] && set -x
   if [[ ${EUID} -ne 0 ]]; then
     die "Bitte als root auf dem Proxmox-VE-Host ausführen."
   fi
