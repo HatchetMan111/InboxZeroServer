@@ -38,7 +38,7 @@ set -euo pipefail
 
 # shellcheck disable=SC2034
 APP="inbox-zero"
-APP_VERSION="1.3.3"
+APP_VERSION="1.3.4"
 REPO_RAW_BASE="https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main"
 
 # Host-/Template-Architektur erkennen (amd64 ist Standard, arm64 zukunftssicher)
@@ -761,6 +761,11 @@ MICROSOFT_TENANT_ID=
 DEFAULT_LLMS=openrouter:anthropic/claude-sonnet-4.5
 LLM_API_KEY=
 
+# Optional: E-Mail-Code-Login ("Sign in with email") — KEIN Erst-Login!
+# Geht nur fuer bestehende Nutzer, die ihn in den Settings aktiviert haben,
+# und braucht einen eigenen Resend-Account zum Versenden der Codes:
+# RESEND_API_KEY=re_...
+
 # Optional: lokales Ollama (kein Cloud-Zwang)
 # DEFAULT_LLMS=ollama:qwen3:4b
 # OLLAMA_BASE_URL=http://<HOST-IP>:11434/api
@@ -811,6 +816,7 @@ ENVEOF
   echo -e "  ${GREEN}Web-UI:${NC}         ${base_url}/"
   echo -e "  ${GREEN}Root-Passwort:${NC}  ${ct_password}"
   echo
+  echo -e "${YELLOW}Hinweis: \"Sign in with email\" ist KEIN Erst-Login (nur Zusatz fuer Bestandskonto, braucht Resend) — nutze Google/Microsoft.${NC}"
   echo -e "${YELLOW}⚠  NÄCHSTE SCHRITTE (einmalig, sonst keine Anmeldung möglich):${NC}"
   echo
   echo "  1) Konfiguration öffnen:"

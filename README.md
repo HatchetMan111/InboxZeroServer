@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![ShellCheck](https://img.shields.io/badge/ShellCheck-passing-brightgreen)](https://www.shellcheck.net/)
 [![Harness](https://img.shields.io/badge/Harness-100%25_passing-brightgreen)](harness/run.sh)
-[![Version](https://img.shields.io/badge/Installer-v1.3.3-blue)](install/inbox-zero.sh)
+[![Version](https://img.shields.io/badge/Installer-v1.3.4-blue)](install/inbox-zero.sh)
 
 > **Community-Scripts-konformer Einzeiler-Installer** für [Inbox Zero](https://github.com/elie222/inbox-zero) (elie222/inbox-zero) als Docker-in-LXC auf Proxmox VE.
 
@@ -72,6 +72,12 @@ pct exec <CT_ID> -- nano /opt/inbox-zero/.env
 
 # 2. Service neu starten
 pct exec <CT_ID> -- systemctl restart inbox-zero
+
+> ℹ️ **„Sign in with email“ ist nicht der Erst-Login:** Dahinter steht ein
+> E-Mail-Code-Verfahren, das nur für bereits bestehende Konten geht, die es
+> in den Settings aktiviert haben (Versand braucht einen eigenen
+> Resend-Account, `RESEND_API_KEY`). Der Erst-Login läuft immer über
+> **Google oder Microsoft** (Button erscheint, sobald echte Keys eingetragen sind).
 
 # 3. Web-UI aufrufen
 # http://<CT-IP>/
