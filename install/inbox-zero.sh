@@ -38,7 +38,7 @@ set -euo pipefail
 
 # shellcheck disable=SC2034
 APP="inbox-zero"
-APP_VERSION="1.3.1"
+APP_VERSION="1.3.2"
 REPO_RAW_BASE="https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main"
 
 # Host-/Template-Architektur erkennen (amd64 ist Standard, arm64 zukunftssicher)
@@ -102,18 +102,29 @@ run_in_ct() {
   fi
 }
 
-# Schreibt Datei im CT via stdin (robust gegen Sonderzeichen)
-# WICHTIG: Fehler hier laut melden — sonst stirbt das Script per set -e still!
+# Schreibt Datei im CT. Primaer: pct push (Proxmox-eigener Datei-Transfer,
+# kein stdin — vermeidet SIGHUP/Exit-129-Probleme von pct exec auf manchen
+# Hosts). Fallback: stdin via tee. Fehler werden laut gemeldet — sonst
+# stirbt das Script per set -e still (Live-Fund CT 113/117)!
 write_in_ct() {
   local dest="$1"; shift
   local content="$*"
   log "CT ${CT_ID}: schreibe ${dest} ($(printf '%s' "${content}" | wc -c) Bytes)"
-  local rc=0
-  printf '%s\n' "${content}" | pct exec "${CT_ID}" -- tee "${dest}" >/dev/null || rc=$?
+  local rc=0 tmp=""
+  tmp=$(mktemp) || die "mktemp fuer ${dest} fehlgeschlagen"
+  printf '%s\n' "${content}" > "${tmp}" || { rm -f "${tmp}"; die "Temp-Datei fuer ${dest} nicht schreibbar"; }
+  pct push "${CT_ID}" "${tmp}" "${dest}" >/dev/null 2>&1 || rc=$?
+  rm -f "${tmp}"
   if [[ ${rc} -ne 0 ]]; then
-    err "Datei-Schreiben fehlgeschlagen (Exit ${rc}): ${dest}"
+    warn "pct push fehlgeschlagen (Exit ${rc}) — Fallback: stdin-tee fuer ${dest}"
+    rc=0
+    printf '%s\n' "${content}" | pct exec "${CT_ID}" -- tee "${dest}" >/dev/null || rc=$?
+  fi
+  if [[ ${rc} -ne 0 ]]; then
+    err "Datei-Schreiben fehlgeschlagen (Exit ${rc}): ${dest} (pct push + tee-Fallback beide fehlgeschlagen)"
     pct exec "${CT_ID}" -- ls -ld "$(dirname "${dest}")" 2>&1 || true
     pct exec "${CT_ID}" -- df -h "$(dirname "${dest}")" 2>&1 || true
+    pct exec "${CT_ID}" -- id 2>&1 || true
     die "Abbruch beim Schreiben von ${dest} in CT ${CT_ID}"
   fi
 }

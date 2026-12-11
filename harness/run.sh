@@ -74,7 +74,7 @@ test_variables() {
   [[ "${out}" == *"PORT=80"* ]]                    && ok "PORT=80"                   || fail "PORT falsch"
   [[ "${out}" == *"APP_PORT=3000"* ]]              && ok "APP_PORT=3000"             || fail "APP_PORT falsch"
   [[ "${out}" == *"UPDATE=0"* ]]                   && ok "UPDATE=0"                  || fail "UPDATE falsch"
-  [[ "${out}" == *"APP_VERSION=1.3.1"* ]]          && ok "APP_VERSION=1.3.1"          || fail "APP_VERSION falsch"
+  [[ "${out}" == *"APP_VERSION=1.3.2"* ]]          && ok "APP_VERSION=1.3.2"          || fail "APP_VERSION falsch"
   [[ "${out}" == *"HOST_ARCH=amd64"* || "${out}" == *"HOST_ARCH=arm64"* ]] && ok "HOST_ARCH erkannt" || fail "HOST_ARCH fehlt"
   [[ "${out}" == *"HatchetMan111/InboxZeroServer"* ]] && ok "REPO_RAW_BASE korrekt"   || fail "REPO_RAW_BASE falsch"
 }
@@ -198,6 +198,11 @@ test_regression_bugs() {
   # BUG 14: pct exec startet keine Shell - "command -v" (Builtin) schlaegt immer fehl
   assert_hasnt "BUG14: kein pct exec -- command -v mehr"      'pct exec "${CT_ID}" -- command -v docker'
   assert_has   "BUG14: Docker-Check via docker compose"      'exec "${CT_ID}" -- docker compose version'
+
+  # BUG 15: pct exec stdin-tee stirbt auf manchen Hosts mit Exit 129 (SIGHUP)
+  assert_has   "BUG15: primaer pct push"                     'pct push "${CT_ID}"'
+  assert_has   "BUG15: tee nur noch als Fallback"            'Fallback: stdin-tee'
+  assert_has   "BUG15: Totalausfall wird laut gemeldet"      'pct push + tee-Fallback beide fehlgeschlagen'
 }
 
 test_ct_creation() {
