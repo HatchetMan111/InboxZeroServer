@@ -38,7 +38,7 @@ set -euo pipefail
 
 # shellcheck disable=SC2034
 APP="inbox-zero"
-APP_VERSION="1.3.4"
+APP_VERSION="1.4.0"
 REPO_RAW_BASE="https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main"
 
 # Host-/Template-Architektur erkennen (amd64 ist Standard, arm64 zukunftssicher)
@@ -62,6 +62,10 @@ TIMEZONE="${TIMEZONE:-Europe/Berlin}"
 PASSWORD="${PASSWORD:-}"
 SSH_KEY="${SSH_KEY:-}"
 BRIDGE="${BRIDGE:-vmbr0}"
+IMAGE="${IMAGE:-ghcr.io/elie222/inbox-zero:latest}"   # per IMAGE=... ueberschreibbar (z. B. eigenes Fork-Image)
+LOCAL_ADMIN_AUTH="${LOCAL_ADMIN_AUTH:-1}"             # 1 = nginx Basic-Auth (lokaler Admin) vor der Web-UI
+ADMIN_EMAIL="${ADMIN_EMAIL:-admin@inboxzero.local}"
+ADMIN_PASSWORD_SHOWN=""                               # wird bei Neu-Anlage gesetzt (fuer Finalausgabe)
 UPDATE="${UPDATE:-0}"
 
 # Interne Pfade (im Container)
@@ -338,7 +342,7 @@ services:
       - inbox-zero-network
 
   web:
-    image: ghcr.io/elie222/inbox-zero:latest
+    image: __IMAGE__
     container_name: inbox-zero-web
     pull_policy: always
     restart: always
@@ -371,6 +375,7 @@ networks:
 COMPOSEEOF
 )"
 compose_content="${compose_content//__APP_PORT__/${APP_PORT}}"
+compose_content="${compose_content//__IMAGE__/${IMAGE}}"
 write_in_ct "${COMPOSE_FILE}" "${compose_content}"
 ok "docker-compose.yml erstellt"
 }
@@ -418,6 +423,36 @@ ensure_env_defaults() {
   ok "Pflicht-Env-Variablen vorhanden (Platzhalter bis echte Keys eingetragen sind)"
 }
 
+
+# ── Lokaler Admin (nginx Basic-Auth) ────────────────────────────────────
+# User-Flow: Browser fragt zuerst Nutzer/Passwort (lokaler Admin, generiert +
+# am Install-Ende angezeigt) -> Inbox-Zero-UI -> dort Google/Microsoft als
+# Postfach verbinden. Idempotent: vorhandene htpasswd bleibt unveraendert.
+ensure_local_admin() {
+  if [[ "${LOCAL_ADMIN_AUTH}" != "1" ]]; then
+    log "Lokaler Admin deaktiviert (LOCAL_ADMIN_AUTH=0)"
+    return 0
+  fi
+  if pct exec "${CT_ID}" -- test -f /etc/nginx/.htpasswd-inbox-zero >/dev/null 2>&1; then
+    ok "Lokaler Admin (Basic-Auth) bereits vorhanden — Zugangsdaten unveraendert"
+    return 0
+  fi
+  local admin_pw admin_hash creds_content
+  admin_pw="$(gen_password)"
+  ADMIN_PASSWORD_SHOWN="${admin_pw}"
+  admin_hash="$(openssl passwd -apr1 "${admin_pw}")"
+  write_in_ct "/etc/nginx/.htpasswd-inbox-zero" "${ADMIN_EMAIL}:${admin_hash}"
+  run_in_ct "chmod 600 /etc/nginx/.htpasswd-inbox-zero"
+  creds_content="Lokaler Admin fuer Inbox Zero (Browser-Login vor der Web-UI)
+Benutzer/E-Mail: ${ADMIN_EMAIL}
+Passwort: ${admin_pw}
+Ablage: /opt/inbox-zero-local-admin.txt (chmod 600)
+Danach in der UI mit Google/Microsoft anmelden und Postfach verbinden."
+  write_in_ct "/opt/inbox-zero-local-admin.txt" "${creds_content}"
+  run_in_ct "chmod 600 /opt/inbox-zero-local-admin.txt"
+  ok "Lokaler Admin angelegt: ${ADMIN_EMAIL} (Passwort wird am Ende angezeigt)"
+}
+
 # ── nginx-Config schreiben (fuer Install + Repair) ────────────────────────
 write_nginx_config() {
   # ── nginx ──────────────────────────────────────────────────────────
@@ -431,9 +466,11 @@ server {
 
     client_max_body_size 50M;
     server_tokens off;
+__AUTH_BLOCK__
 
     # Healthcheck für Proxmox/Monitoring
     location = /health {
+        auth_basic off;
         access_log off;
         add_header Content-Type text/plain;
         return 200 "healthy\n";
@@ -462,6 +499,12 @@ NGINXEOF
     default upgrade;
     ""      close;
 }'
+  local auth_block=""
+  if [[ "${LOCAL_ADMIN_AUTH}" == "1" ]]; then
+    auth_block='    auth_basic "Inbox Zero - lokaler Admin";
+    auth_basic_user_file /etc/nginx/.htpasswd-inbox-zero;'
+  fi
+  nginx_content="${nginx_content//__AUTH_BLOCK__/${auth_block}}"
   write_in_ct "/etc/nginx/conf.d/00-websocket-upgrade.conf" "${ws_map_content}"
   write_in_ct "${NGINX_CONF}" "${nginx_content}"
   run_in_ct "ln -sf ${NGINX_CONF} ${NGINX_ENABLED}"
@@ -557,6 +600,7 @@ do_update() {
   # ACHTUNG: pct exec startet KEINE Shell — "command -v" (Builtin) wuerde immer fehlschlagen!
   pct exec "${CT_ID}" -- docker compose version >/dev/null 2>&1 \
     || die "Docker fehlt in CT ${CT_ID} — unvollstaendige Erstinstallation? Bitte zerstoeren (pct destroy ${CT_ID}) und frisch installieren."
+  ensure_local_admin
   write_nginx_config
   write_systemd_unit
 
@@ -568,6 +612,9 @@ do_update() {
     echo -e "  ${YELLOW}Google-Redirect-URI (exakt so in Google Cloud eintragen):${NC}"
     echo "    ${upd_base}/api/auth/callback/google"
     echo -e "  ${YELLOW}Microsoft-Redirect-URI:${NC} ${upd_base}/api/auth/callback/microsoft"
+    if [[ "${LOCAL_ADMIN_AUTH}" == "1" ]]; then
+      echo "  Lokaler Admin: ${ADMIN_EMAIL} (Passwort im CT: /opt/inbox-zero-local-admin.txt)"
+    fi
     echo "  Echte Keys in ${ENV_FILE} eintragen (your-... ersetzen), dann:"
     echo "    pct exec ${CT_ID} -- systemctl restart ${SERVICE_NAME}"
     return 0
@@ -778,6 +825,7 @@ ENVEOF
 
   write_compose_file
 
+  ensure_local_admin
   write_nginx_config
 
   write_systemd_unit
@@ -814,6 +862,15 @@ ENVEOF
   echo -e "  ${GREEN}Container:${NC}      ${CT_HOSTNAME}  (CT-ID: ${CT_ID})"
   echo -e "  ${GREEN}IP-Adresse:${NC}     ${ip}"
   echo -e "  ${GREEN}Web-UI:${NC}         ${base_url}/"
+  if [[ "${LOCAL_ADMIN_AUTH}" == "1" ]]; then
+    echo -e "  ${GREEN}Lokaler Admin:${NC}  ${ADMIN_EMAIL}"
+    if [[ -n "${ADMIN_PASSWORD_SHOWN}" ]]; then
+      echo -e "  ${GREEN}Passwort:${NC}       ${ADMIN_PASSWORD_SHOWN}"
+    else
+      echo -e "  ${GREEN}Passwort:${NC}       (unveraendert — im CT: pct exec ${CT_ID} -- cat /opt/inbox-zero-local-admin.txt)"
+    fi
+    echo "  → Erst mit diesen Daten im Browser einloggen, dann in der UI Google/Microsoft verbinden."
+  fi
   echo -e "  ${GREEN}Root-Passwort:${NC}  ${ct_password}"
   echo
   echo -e "${YELLOW}Hinweis: \"Sign in with email\" ist KEIN Erst-Login (nur Zusatz fuer Bestandskonto, braucht Resend) — nutze Google/Microsoft.${NC}"

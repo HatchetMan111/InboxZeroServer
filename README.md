@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![ShellCheck](https://img.shields.io/badge/ShellCheck-passing-brightgreen)](https://www.shellcheck.net/)
 [![Harness](https://img.shields.io/badge/Harness-100%25_passing-brightgreen)](harness/run.sh)
-[![Version](https://img.shields.io/badge/Installer-v1.3.4-blue)](install/inbox-zero.sh)
+[![Version](https://img.shields.io/badge/Installer-v1.4.0-blue)](install/inbox-zero.sh)
 
 > **Community-Scripts-konformer Einzeiler-Installer** für [Inbox Zero](https://github.com/elie222/inbox-zero) (elie222/inbox-zero) als Docker-in-LXC auf Proxmox VE.
 
@@ -41,6 +41,9 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZero
 | `TEMPLATE_STORAGE` | automatisch | Template-Storage (leer = erstes `vztmpl`-Storage) |
 | `BRIDGE` | `vmbr0` | Netzwerk-Bridge |
 | `UPDATE` | `0` | `1` = nur Images aktualisieren + Neustart (mit `CT_ID` setzen!) |
+| `IMAGE` | `ghcr.io/elie222/inbox-zero:latest` | Docker-Image (eigenes Fork-Image eintragbar) |
+| `LOCAL_ADMIN_AUTH` | `1` | nginx Basic-Auth als lokaler Admin vor der Web-UI aktiv |
+| `ADMIN_EMAIL` | `admin@inboxzero.local` | Benutzername/E-Mail für den lokalen Admin |
 | `CORES` | `2` | vCPU-Kerne |
 | `MEMORY` | `2048` | RAM in MB |
 | `DISK` | `8` | Disk in GB |
@@ -83,6 +86,21 @@ pct exec <CT_ID> -- systemctl restart inbox-zero
 # http://<CT-IP>/
 # → "Add Account" → Google/Microsoft OAuth → Fertig!
 ```
+
+### Lokaler Admin-Login (Erstinstallation)
+
+Der Installer legt einen lokalen Admin an und zeigt ihn am Ende an
+(E-Mail `admin@inboxzero.local` + generiertes Passwort, Ablage im CT:
+`/opt/inbox-zero-local-admin.txt`):
+
+1. `http://<CT-IP>/` öffnen → Browser-Login mit dem lokalen Admin
+2. In der Inbox-Zero-Oberfläche mit **Google/Microsoft einloggen** und das
+   Postfach verbinden (weitere Konten lassen sich danach in der UI linken)
+
+> Der lokale Admin ist ein nginx-Basic-Auth-Gate vor der App (Upstream hat
+> kein Passwort-Login, `emailAndPassword` ist hart deaktiviert). Das
+> eigentliche App-Konto entsteht weiterhin beim ersten Google/Microsoft-Login.
+> Mit `LOCAL_ADMIN_AUTH=0` lässt sich das Gate abschalten.
 
 ### OAuth-Credentials erstellen:
 

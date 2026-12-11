@@ -74,7 +74,7 @@ test_variables() {
   [[ "${out}" == *"PORT=80"* ]]                    && ok "PORT=80"                   || fail "PORT falsch"
   [[ "${out}" == *"APP_PORT=3000"* ]]              && ok "APP_PORT=3000"             || fail "APP_PORT falsch"
   [[ "${out}" == *"UPDATE=0"* ]]                   && ok "UPDATE=0"                  || fail "UPDATE falsch"
-  [[ "${out}" == *"APP_VERSION=1.3.4"* ]]          && ok "APP_VERSION=1.3.4"          || fail "APP_VERSION falsch"
+  [[ "${out}" == *"APP_VERSION=1.4.0"* ]]          && ok "APP_VERSION=1.4.0"          || fail "APP_VERSION falsch"
   [[ "${out}" == *"HOST_ARCH=amd64"* || "${out}" == *"HOST_ARCH=arm64"* ]] && ok "HOST_ARCH erkannt" || fail "HOST_ARCH fehlt"
   [[ "${out}" == *"HatchetMan111/InboxZeroServer"* ]] && ok "REPO_RAW_BASE korrekt"   || fail "REPO_RAW_BASE falsch"
 }
@@ -85,7 +85,7 @@ test_functions_exist() {
   for f in log ok warn err die run_in_ct write_in_ct gen_password gen_hex32 gen_hex16 \
            detect_template detect_template_storage detect_ct_storage \
            wait_for_ct_network verify_ct_started ct_ip apt_update apt_install \
-           validate_inputs app_responds wait_for_health write_compose_file write_nginx_config \
+           validate_inputs app_responds wait_for_health write_compose_file write_nginx_config ensure_local_admin \
            write_systemd_unit ensure_env_defaults \
            do_update main; do
     if grep -qE "^${f}\(\)" "${INSTALL_SCRIPT}"; then ok "Funktion ${f}()"; else fail "Funktion ${f}() fehlt"; fi
@@ -210,6 +210,17 @@ test_regression_bugs() {
   assert_has   "BUG16: REPLACE_ME-Migration in ensure_env"   "REPLACE_ME_SET_GOOGLE_CLIENT_ID_IN_ENV|GOOGLE_CLIENT_ID=your-google-client-id-set-in-env"
   assert_has   "BUG16: Redirect-URI im Update-Output"        "/api/auth/callback/google"
   if grep -qE '^GOOGLE_CLIENT_ID=REPLACE_ME' "${INSTALL_SCRIPT}"; then fail "BUG16: Template nutzt noch REPLACE_ME-Platzhalter"; else ok "BUG16: kein REPLACE_ME-Platzhalter im Template"; fi
+
+  # BUG 17: Lokaler Admin-Login (nginx Basic-Auth) + IMAGE-Variable
+  assert_has   "BUG17: ensure_local_admin() existiert"       'ensure_local_admin()'
+  assert_has   "BUG17: htpasswd per openssl apr1"            'openssl passwd -apr1'
+  assert_has   "BUG17: auth_basic_user_file im nginx"        'auth_basic_user_file /etc/nginx/.htpasswd-inbox-zero'
+  assert_has   "BUG17: Health-Location ohne Auth"            'auth_basic off;'
+  assert_has   "BUG17: Zugangsdaten-Datei im CT"             '/opt/inbox-zero-local-admin.txt'
+  assert_has   "BUG17: Passwort wird am Ende angezeigt"      'ADMIN_PASSWORD_SHOWN'
+  assert_has   "BUG17: IMAGE-Variable (Fork-faehig)"         'IMAGE="${IMAGE:-ghcr.io/elie222/inbox-zero:latest}"'
+  assert_has   "BUG17: IMAGE-Platzhalter im Compose"         '__IMAGE__'
+  assert_has   "BUG17: LOCAL_ADMIN_AUTH abschaltbar"         'LOCAL_ADMIN_AUTH="${LOCAL_ADMIN_AUTH:-1}"'
 }
 
 test_ct_creation() {
