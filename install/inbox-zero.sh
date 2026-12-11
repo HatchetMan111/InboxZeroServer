@@ -38,7 +38,7 @@ set -euo pipefail
 
 # shellcheck disable=SC2034
 APP="inbox-zero"
-APP_VERSION="1.3.2"
+APP_VERSION="1.3.3"
 REPO_RAW_BASE="https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main"
 
 # Host-/Template-Architektur erkennen (amd64 ist Standard, arm64 zukunftssicher)
@@ -399,8 +399,13 @@ ensure_env_defaults() {
       if grep -q \"^\${k}=\" \"\$f\"; then sed -i \"s|^\${k}=.*|\${k}=\${v}|\" \"\$f\";
       else printf '%s=%s\n' \"\$k\" \"\$v\" >> \"\$f\"; fi
     }
-    set_kv GOOGLE_CLIENT_ID 'REPLACE_ME_SET_GOOGLE_CLIENT_ID_IN_ENV'
-    set_kv GOOGLE_CLIENT_SECRET 'REPLACE_ME_SET_GOOGLE_CLIENT_SECRET_IN_ENV'
+    # Alte REPLACE_ME-Platzhalter (<=v1.3.2) in deaktivierenden your-... migrieren:
+    # Upstream hasGoogleOauthConfig() behandelt your-* als NICHT konfiguriert ->
+    # kein kaputter Google-Button mit Fake-Credentials (verursachte Google-400).
+    sed -i \"s|^GOOGLE_CLIENT_ID=REPLACE_ME_SET_GOOGLE_CLIENT_ID_IN_ENV|GOOGLE_CLIENT_ID=your-google-client-id-set-in-env|\" \"\$f\" || true
+    sed -i \"s|^GOOGLE_CLIENT_SECRET=REPLACE_ME_SET_GOOGLE_CLIENT_SECRET_IN_ENV|GOOGLE_CLIENT_SECRET=your-google-client-secret-set-in-env|\" \"\$f\" || true
+    set_kv GOOGLE_CLIENT_ID 'your-google-client-id-set-in-env'
+    set_kv GOOGLE_CLIENT_SECRET 'your-google-client-secret-set-in-env'
     set_kv GOOGLE_PUBSUB_TOPIC_NAME 'projects/placeholder/topics/inbox-zero'
     set_kv GOOGLE_PUBSUB_VERIFICATION_TOKEN \"\$(gen_tok)\"
     set_kv DEFAULT_LLMS 'openrouter:anthropic/claude-sonnet-4.5'
@@ -559,7 +564,12 @@ do_update() {
   run_in_ct "systemctl restart ${SERVICE_NAME}"
 
   if wait_for_health 300; then
-    ok "Update erfolgreich — http://$(ct_ip):${PORT}/"
+    ok "Update erfolgreich — ${upd_base}/"
+    echo -e "  ${YELLOW}Google-Redirect-URI (exakt so in Google Cloud eintragen):${NC}"
+    echo "    ${upd_base}/api/auth/callback/google"
+    echo -e "  ${YELLOW}Microsoft-Redirect-URI:${NC} ${upd_base}/api/auth/callback/microsoft"
+    echo "  Echte Keys in ${ENV_FILE} eintragen (your-... ersetzen), dann:"
+    echo "    pct exec ${CT_ID} -- systemctl restart ${SERVICE_NAME}"
     return 0
   fi
   err "Healthcheck nach Update fehlgeschlagen."
@@ -726,8 +736,8 @@ NEXT_PUBLIC_BYPASS_PREMIUM_CHECKS=true
 # =============================================================================
 # Google (Gmail) — https://console.cloud.google.com/apis/credentials
 #   Redirect URI: ${base_url}/api/auth/callback/google
-GOOGLE_CLIENT_ID=REPLACE_ME_SET_GOOGLE_CLIENT_ID_IN_ENV
-GOOGLE_CLIENT_SECRET=REPLACE_ME_SET_GOOGLE_CLIENT_SECRET_IN_ENV
+GOOGLE_CLIENT_ID=your-google-client-id-set-in-env
+GOOGLE_CLIENT_SECRET=your-google-client-secret-set-in-env
 GOOGLE_PUBSUB_TOPIC_NAME=projects/placeholder/topics/inbox-zero
 GOOGLE_PUBSUB_VERIFICATION_TOKEN=${pubsub_token}
 

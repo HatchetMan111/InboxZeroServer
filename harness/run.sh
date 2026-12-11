@@ -74,7 +74,7 @@ test_variables() {
   [[ "${out}" == *"PORT=80"* ]]                    && ok "PORT=80"                   || fail "PORT falsch"
   [[ "${out}" == *"APP_PORT=3000"* ]]              && ok "APP_PORT=3000"             || fail "APP_PORT falsch"
   [[ "${out}" == *"UPDATE=0"* ]]                   && ok "UPDATE=0"                  || fail "UPDATE falsch"
-  [[ "${out}" == *"APP_VERSION=1.3.2"* ]]          && ok "APP_VERSION=1.3.2"          || fail "APP_VERSION falsch"
+  [[ "${out}" == *"APP_VERSION=1.3.3"* ]]          && ok "APP_VERSION=1.3.3"          || fail "APP_VERSION falsch"
   [[ "${out}" == *"HOST_ARCH=amd64"* || "${out}" == *"HOST_ARCH=arm64"* ]] && ok "HOST_ARCH erkannt" || fail "HOST_ARCH fehlt"
   [[ "${out}" == *"HatchetMan111/InboxZeroServer"* ]] && ok "REPO_RAW_BASE korrekt"   || fail "REPO_RAW_BASE falsch"
 }
@@ -166,8 +166,8 @@ test_regression_bugs() {
   assert_hasnt "BUG10: kein ungeschuetzter Template-Capture" 'template=$(detect_template "${tpl_storage}")'
 
   # BUG 11: Upstream env.ts verlangt Pflichtwerte (min 1) - leere .env -> App tot
-  assert_has   "BUG11: GOOGLE_CLIENT_ID-Platzhalter"       "GOOGLE_CLIENT_ID=REPLACE_ME_SET_GOOGLE_CLIENT_ID_IN_ENV"
-  assert_has   "BUG11: GOOGLE_CLIENT_SECRET-Platzhalter"   "GOOGLE_CLIENT_SECRET=REPLACE_ME_SET_GOOGLE_CLIENT_SECRET_IN_ENV"
+  assert_has   "BUG11: GOOGLE_CLIENT_ID-Platzhalter"       "GOOGLE_CLIENT_ID=your-google-client-id-set-in-env"
+  assert_has   "BUG11: GOOGLE_CLIENT_SECRET-Platzhalter"   "GOOGLE_CLIENT_SECRET=your-google-client-secret-set-in-env"
   assert_has   "BUG11: GOOGLE_PUBSUB_TOPIC_NAME gesetzt"   "GOOGLE_PUBSUB_TOPIC_NAME=projects/placeholder/topics/inbox-zero"
   assert_has   "BUG11: NODE_ENV=production im Compose"     "NODE_ENV: production"
   assert_has   "BUG11: ensure_env_defaults() existiert"    'ensure_env_defaults()'
@@ -203,6 +203,13 @@ test_regression_bugs() {
   assert_has   "BUG15: primaer pct push"                     'pct push "${CT_ID}"'
   assert_has   "BUG15: tee nur noch als Fallback"            'Fallback: stdin-tee'
   assert_has   "BUG15: Totalausfall wird laut gemeldet"      'pct push + tee-Fallback beide fehlgeschlagen'
+
+  # BUG 16: REPLACE_ME-Platzhalter gelten bei Upstream als konfiguriert ->
+  # Google-Button mit Fake-Credentials -> Google 400. your-* deaktiviert sauber.
+  assert_has   "BUG16: your--Platzhalter im Template"        "GOOGLE_CLIENT_ID=your-google-client-id-set-in-env"
+  assert_has   "BUG16: REPLACE_ME-Migration in ensure_env"   "REPLACE_ME_SET_GOOGLE_CLIENT_ID_IN_ENV|GOOGLE_CLIENT_ID=your-google-client-id-set-in-env"
+  assert_has   "BUG16: Redirect-URI im Update-Output"        "/api/auth/callback/google"
+  if grep -qE '^GOOGLE_CLIENT_ID=REPLACE_ME' "${INSTALL_SCRIPT}"; then fail "BUG16: Template nutzt noch REPLACE_ME-Platzhalter"; else ok "BUG16: kein REPLACE_ME-Platzhalter im Template"; fi
 }
 
 test_ct_creation() {
