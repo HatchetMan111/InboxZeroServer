@@ -74,7 +74,7 @@ test_variables() {
   [[ "${out}" == *"PORT=80"* ]]                    && ok "PORT=80"                   || fail "PORT falsch"
   [[ "${out}" == *"APP_PORT=3000"* ]]              && ok "APP_PORT=3000"             || fail "APP_PORT falsch"
   [[ "${out}" == *"UPDATE=0"* ]]                   && ok "UPDATE=0"                  || fail "UPDATE falsch"
-  [[ "${out}" == *"APP_VERSION=1.4.0"* ]]          && ok "APP_VERSION=1.4.0"          || fail "APP_VERSION falsch"
+  [[ "${out}" == *"APP_VERSION=1.4.1"* ]]          && ok "APP_VERSION=1.4.1"          || fail "APP_VERSION falsch"
   [[ "${out}" == *"HOST_ARCH=amd64"* || "${out}" == *"HOST_ARCH=arm64"* ]] && ok "HOST_ARCH erkannt" || fail "HOST_ARCH fehlt"
   [[ "${out}" == *"HatchetMan111/InboxZeroServer"* ]] && ok "REPO_RAW_BASE korrekt"   || fail "REPO_RAW_BASE falsch"
 }
@@ -86,6 +86,7 @@ test_functions_exist() {
            detect_template detect_template_storage detect_ct_storage \
            wait_for_ct_network verify_ct_started ct_ip apt_update apt_install \
            validate_inputs app_responds wait_for_health write_compose_file write_nginx_config ensure_local_admin \
+           write_env_file install_docker \
            write_systemd_unit ensure_env_defaults \
            do_update main; do
     if grep -qE "^${f}\(\)" "${INSTALL_SCRIPT}"; then ok "Funktion ${f}()"; else fail "Funktion ${f}() fehlt"; fi
@@ -182,7 +183,7 @@ test_regression_bugs() {
   assert_has   "BUG12: Hostname-Abgleich"                    'ct_seen_hostname'
   assert_has   "BUG12: Compose-Projektname-Abgleich"         'grep -q "^name: inbox-zero"'
   assert_has   "BUG12: Abbruch vor jeder Veraenderung"       'es wurde nichts veraendert'
-  assert_has   "BUG12: Compose-Existenz ist Pflicht"         'docker-compose.yml fehlt in CT'
+  assert_has   "BUG12: Converge schreibt Compose unabhaengig vom Altbestand" 'write_compose_file'
   assert_hasnt "BUG12: kein warn+skip mehr bei fehlendem Compose" 'ueberspringe Compose-Neuschreiben'
 
   # BUG 13: write_in_ct starb still per set -e (keine Fehlermeldung), und
@@ -221,6 +222,16 @@ test_regression_bugs() {
   assert_has   "BUG17: IMAGE-Variable (Fork-faehig)"         'IMAGE="${IMAGE:-ghcr.io/elie222/inbox-zero:latest}"'
   assert_has   "BUG17: IMAGE-Platzhalter im Compose"         '__IMAGE__'
   assert_has   "BUG17: LOCAL_ADMIN_AUTH abschaltbar"         'LOCAL_ADMIN_AUTH="${LOCAL_ADMIN_AUTH:-1}"'
+
+  # BUG 18: pct exec erbt TTY-stdin -> zufaellige SIGHUP/129-Abbruche (CT 113/117/121)
+  assert_has   "BUG18: pct-Wrapper vorhanden"                'pct() {'
+  assert_has   "BUG18: Wrapper trennt TTY-stdin ab"          'command pct "$@" </dev/null'
+  assert_has   "BUG18: TTY-Check im Wrapper"                 '[[ -t 0 ]]'
+  assert_has   "BUG18: run_in_ct retry bei 129"              'Exit 129 (SIGHUP) bei CT-Befehl'
+  assert_has   "BUG18: write_env_file() existiert"           'write_env_file()'
+  assert_has   "BUG18: install_docker() existiert"           'install_docker()'
+  assert_has   "BUG18: Converge installiert Docker bei Bedarf" 'install_docker'
+  assert_hasnt "BUG18: kein Docker-fehlt-Abbruch mehr"       'Docker fehlt in CT'
 }
 
 test_ct_creation() {

@@ -38,7 +38,7 @@ set -euo pipefail
 
 # shellcheck disable=SC2034
 APP="inbox-zero"
-APP_VERSION="1.4.0"
+APP_VERSION="1.4.1"
 REPO_RAW_BASE="https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main"
 
 # Host-/Template-Architektur erkennen (amd64 ist Standard, arm64 zukunftssicher)
@@ -91,12 +91,32 @@ err()  { echo -e "${RED}[ERR]${NC}   $*" >&2; }
 
 die() { err "$*"; exit 1; }
 
-# Führt Befehl im CT aus, mit vollständiger Fehlerkette
+# pct-Wrapper: TTY-stdin abtrennen. pct exec erbt sonst das Terminal aus der
+# SSH-Shell und stirbt zufaellig mit SIGHUP (Exit 129) — Live-Funde in CT
+# 113/117/121 an beliebigen Stellen (tee, install, apt...). Pipes (stdin ist
+# kein TTY, z. B. printf | pct exec tee) bleiben unveraendert durchgereicht.
+pct() {
+  if [[ -t 0 ]]; then
+    command pct "$@" </dev/null
+  else
+    command pct "$@"
+  fi
+}
+
+# Führt Befehl im CT aus, mit vollständiger Fehlerkette + Retry bei SIGHUP(129)
 run_in_ct() {
   local cmd="$*"
   log "CT ${CT_ID}: ${cmd}"
-  local rc=0
-  pct exec "${CT_ID}" -- bash -c "${cmd}" || rc=$?
+  local rc=0 attempt=1
+  while (( attempt <= 3 )); do
+    rc=0
+    pct exec "${CT_ID}" -- bash -c "${cmd}" || rc=$?
+    [[ ${rc} -ne 129 ]] && break
+    (( attempt >= 3 )) && break
+    warn "Exit 129 (SIGHUP) bei CT-Befehl — Retry $((attempt+1))/3 nach 2s..."
+    sleep 2
+    attempt=$((attempt+1))
+  done
   if [[ ${rc} -ne 0 ]]; then
     err "Befehl fehlgeschlagen (Exit ${rc}): ${cmd}"
     err "--- journalctl -n 50 ---"
@@ -121,8 +141,16 @@ write_in_ct() {
   rm -f "${tmp}"
   if [[ ${rc} -ne 0 ]]; then
     warn "pct push fehlgeschlagen (Exit ${rc}) — Fallback: stdin-tee fuer ${dest}"
-    rc=0
-    printf '%s\n' "${content}" | pct exec "${CT_ID}" -- tee "${dest}" >/dev/null || rc=$?
+    local tee_try=1
+    while (( tee_try <= 2 )); do
+      rc=0
+      printf '%s\n' "${content}" | pct exec "${CT_ID}" -- tee "${dest}" >/dev/null || rc=$?
+      [[ ${rc} -ne 129 ]] && break
+      (( tee_try >= 2 )) && break
+      warn "tee Exit 129 (SIGHUP) — Retry 2/2 nach 2s..."
+      sleep 2
+      tee_try=$((tee_try+1))
+    done
   fi
   if [[ ${rc} -ne 0 ]]; then
     err "Datei-Schreiben fehlgeschlagen (Exit ${rc}): ${dest} (pct push + tee-Fallback beide fehlgeschlagen)"
@@ -553,6 +581,121 @@ SERVICEEOF
   ok "systemd-Unit aktiviert (Auto-Start bei Boot)"
 }
 
+# ── .env mit generierten Secrets schreiben (fuer Install + Resume) ─────────
+write_env_file() {
+  local base_url="$1"
+  # ── Secrets generieren (einmalig, bleiben bei Re-Run erhalten) ─────
+  local db_password auth_secret email_encrypt_secret email_encrypt_salt
+  local internal_api_key api_key_salt cron_secret redis_http_token
+
+  db_password="$(gen_password)"
+  auth_secret="$(gen_hex32)"
+  email_encrypt_secret="$(gen_hex32)"
+  email_encrypt_salt="$(gen_hex16)"
+  internal_api_key="$(gen_hex32)"
+  api_key_salt="$(gen_hex32)"
+  cron_secret="$(gen_hex32)"
+  redis_http_token="$(gen_hex32)"
+  pubsub_token="$(gen_hex32)"
+
+  # ── .env schreiben (Upstream-Variablen!) ───────────────────────────
+  log "Schreibe .env (Secrets auto-generiert)..."
+  local env_content
+  env_content="$(cat <<ENVEOF
+# =============================================================================
+# Inbox Zero — Konfiguration
+# Nach Änderungen: systemctl restart inbox-zero
+# =============================================================================
+
+# --- URLs (öffentliche Adresse — wichtig für OAuth-Redirects!) ---
+NEXT_PUBLIC_BASE_URL=${base_url}
+
+# --- Datenbank (interner Docker-Service) ---
+DATABASE_URL=postgresql://postgres:${db_password}@db:5432/inboxzero?schema=public
+DIRECT_URL=postgresql://postgres:${db_password}@db:5432/inboxzero?schema=public
+POSTGRES_USER=postgres
+POSTGRES_DB=inboxzero
+POSTGRES_PASSWORD=${db_password}
+
+# --- Redis (HTTP-Proxy für die App) ---
+REDIS_HTTP_URL=http://serverless-redis-http:80
+REDIS_HTTP_TOKEN=${redis_http_token}
+
+# --- Pflicht-Secrets (bereits generiert — NICHT ändern ohne Datenverlust) ---
+AUTH_SECRET=${auth_secret}
+EMAIL_ENCRYPT_SECRET=${email_encrypt_secret}
+EMAIL_ENCRYPT_SALT=${email_encrypt_salt}
+INTERNAL_API_KEY=${internal_api_key}
+API_KEY_SALT=${api_key_salt}
+CRON_SECRET=${cron_secret}
+
+# --- Self-Hosting: Premium-Checks aus ---
+NEXT_PUBLIC_BYPASS_PREMIUM_CHECKS=true
+
+# =============================================================================
+# HIER EINTRAGEN: OAuth-Provider
+# =============================================================================
+# Google (Gmail) — https://console.cloud.google.com/apis/credentials
+#   Redirect URI: ${base_url}/api/auth/callback/google
+GOOGLE_CLIENT_ID=your-google-client-id-set-in-env
+GOOGLE_CLIENT_SECRET=your-google-client-secret-set-in-env
+GOOGLE_PUBSUB_TOPIC_NAME=projects/placeholder/topics/inbox-zero
+GOOGLE_PUBSUB_VERIFICATION_TOKEN=${pubsub_token}
+
+# Microsoft (Outlook/365) — https://portal.azure.com → App registrations
+#   Redirect URI: ${base_url}/api/auth/callback/microsoft
+MICROSOFT_CLIENT_ID=
+MICROSOFT_CLIENT_SECRET=
+# Leer lassen für "common" (alle Tenants), oder Tenant-ID eintragen:
+MICROSOFT_TENANT_ID=
+
+# =============================================================================
+# HIER EINTRAGEN: KI-Provider (für die KI-Features zwingend nötig)
+# =============================================================================
+# Beispiel OpenRouter:
+#   LLM_API_KEY=sk-or-v1-...
+#   DEFAULT_LLMS=openrouter:anthropic/claude-sonnet-4.5
+# Beispiel OpenAI:
+#   LLM_API_KEY=sk-...
+#   DEFAULT_LLMS=openai:gpt-4o-mini
+# (DEFAULT_LLMS ist Pflicht und vorbelegt — bei anderem Provider oben anpassen)
+DEFAULT_LLMS=openrouter:anthropic/claude-sonnet-4.5
+LLM_API_KEY=
+
+# Optional: E-Mail-Code-Login ("Sign in with email") — KEIN Erst-Login!
+# Geht nur fuer bestehende Nutzer, die ihn in den Settings aktiviert haben,
+# und braucht einen eigenen Resend-Account zum Versenden der Codes:
+# RESEND_API_KEY=re_...
+
+# Optional: lokales Ollama (kein Cloud-Zwang)
+# DEFAULT_LLMS=ollama:qwen3:4b
+# OLLAMA_BASE_URL=http://<HOST-IP>:11434/api
+ENVEOF
+)"
+  write_in_ct "${ENV_FILE}" "${env_content}"
+  run_in_ct "chmod 600 ${ENV_FILE}"
+  ensure_env_defaults "${base_url}"
+  ok ".env erstellt"
+}
+
+# ── Docker installieren (idempotent, fuer Install + Resume in do_update) ──
+install_docker() {
+  if pct exec "${CT_ID}" -- docker compose version >/dev/null 2>&1; then
+    log "Docker ist bereits installiert — ueberspringe Installation"
+    run_in_ct "systemctl enable --now docker"
+    return 0
+  fi
+  log "Installiere Docker & Compose Plugin..."
+  run_in_ct "install -m 0755 -d /etc/apt/keyrings"
+  run_in_ct "curl -fsSL --retry 3 --retry-delay 2 https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc"
+  run_in_ct "chmod a+r /etc/apt/keyrings/docker.asc"
+  run_in_ct "printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian %s stable\\n' \"\$(dpkg --print-architecture)\" \"\$(. /etc/os-release && echo \$VERSION_CODENAME)\" > /etc/apt/sources.list.d/docker.list"
+  apt_update
+  apt_install "docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
+  run_in_ct "systemctl enable --now docker"
+  run_in_ct "docker compose version"
+}
+
 # ═══════════════════════════════════════════════════════════════════════
 # UPDATE-MODUS
 # ═══════════════════════════════════════════════════════════════════════
@@ -588,18 +731,20 @@ do_update() {
   [[ -n "${upd_ip}" ]] || die "CT ${CT_ID}: keine IPv4-Adresse ermittelt — bitte Base-URL manuell in ${ENV_FILE} setzen"
   upd_base="http://${upd_ip}"
   [[ "${PORT}" != "80" ]] && upd_base="http://${upd_ip}:${PORT}"
-  pct exec "${CT_ID}" -- test -f "${COMPOSE_FILE}" >/dev/null 2>&1 \
-    || die "docker-compose.yml fehlt in CT ${CT_ID} (${COMPOSE_FILE}) — Zustand unbekannt. Bitte CT pruefen oder frisch installieren."
-  write_compose_file
-  pct exec "${CT_ID}" -- test -f "${ENV_FILE}" >/dev/null 2>&1 \
-    || die ".env fehlt in CT ${CT_ID} (${ENV_FILE}) — bitte pruefen oder frisch installieren."
-  ensure_env_defaults "${upd_base}"
-
   # Converge/Repair: fehlende Teile einer abgebrochenen Erstinstallation
-  # (nginx/systemd) werden hier nachgezogen — kein Neuinstall noetig.
-  # ACHTUNG: pct exec startet KEINE Shell — "command -v" (Builtin) wuerde immer fehlschlagen!
-  pct exec "${CT_ID}" -- docker compose version >/dev/null 2>&1 \
-    || die "Docker fehlt in CT ${CT_ID} — unvollstaendige Erstinstallation? Bitte zerstoeren (pct destroy ${CT_ID}) und frisch installieren."
+  # (Basis-Pakete/Docker/.env/Compose/nginx/systemd) werden hier nachgezogen —
+  # kein Neuinstall noetig (idempotent, vorhandene Secrets bleiben erhalten).
+  apt_update
+  apt_install "curl ca-certificates gnupg git nginx openssl jq"
+  install_docker
+  run_in_ct "mkdir -p ${APP_DIR}"
+  write_compose_file
+  if pct exec "${CT_ID}" -- test -f "${ENV_FILE}" >/dev/null 2>&1; then
+    ensure_env_defaults "${upd_base}"
+  else
+    warn "Keine bestehende .env in CT ${CT_ID} — lege sie neu an (Resume einer abgebrochenen Erstinstallation)"
+    write_env_file "${upd_base}"
+  fi
   ensure_local_admin
   write_nginx_config
   write_systemd_unit
@@ -716,112 +861,12 @@ main() {
   apt_update
   apt_install "curl ca-certificates gnupg git nginx openssl jq"
 
-  # ── Docker ─────────────────────────────────────────────────────────
-  log "Installiere Docker & Compose Plugin..."
-  run_in_ct "install -m 0755 -d /etc/apt/keyrings"
-  run_in_ct "curl -fsSL --retry 3 --retry-delay 2 https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc"
-  run_in_ct "chmod a+r /etc/apt/keyrings/docker.asc"
-  run_in_ct "printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian %s stable\n' \"\$(dpkg --print-architecture)\" \"\$(. /etc/os-release && echo \$VERSION_CODENAME)\" > /etc/apt/sources.list.d/docker.list"
-  apt_update
-  apt_install "docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
-  run_in_ct "systemctl enable --now docker"
-  run_in_ct "docker compose version"
+  install_docker
 
   # ── App-Verzeichnis ────────────────────────────────────────────────
   run_in_ct "mkdir -p ${APP_DIR}"
 
-  # ── Secrets generieren (einmalig, bleiben bei Re-Run erhalten) ─────
-  local db_password auth_secret email_encrypt_secret email_encrypt_salt
-  local internal_api_key api_key_salt cron_secret redis_http_token
-
-  db_password="$(gen_password)"
-  auth_secret="$(gen_hex32)"
-  email_encrypt_secret="$(gen_hex32)"
-  email_encrypt_salt="$(gen_hex16)"
-  internal_api_key="$(gen_hex32)"
-  api_key_salt="$(gen_hex32)"
-  cron_secret="$(gen_hex32)"
-  redis_http_token="$(gen_hex32)"
-  pubsub_token="$(gen_hex32)"
-
-  # ── .env schreiben (Upstream-Variablen!) ───────────────────────────
-  log "Schreibe .env (Secrets auto-generiert)..."
-  local env_content
-  env_content="$(cat <<ENVEOF
-# =============================================================================
-# Inbox Zero — Konfiguration
-# Nach Änderungen: systemctl restart inbox-zero
-# =============================================================================
-
-# --- URLs (öffentliche Adresse — wichtig für OAuth-Redirects!) ---
-NEXT_PUBLIC_BASE_URL=${base_url}
-
-# --- Datenbank (interner Docker-Service) ---
-DATABASE_URL=postgresql://postgres:${db_password}@db:5432/inboxzero?schema=public
-DIRECT_URL=postgresql://postgres:${db_password}@db:5432/inboxzero?schema=public
-POSTGRES_USER=postgres
-POSTGRES_DB=inboxzero
-POSTGRES_PASSWORD=${db_password}
-
-# --- Redis (HTTP-Proxy für die App) ---
-REDIS_HTTP_URL=http://serverless-redis-http:80
-REDIS_HTTP_TOKEN=${redis_http_token}
-
-# --- Pflicht-Secrets (bereits generiert — NICHT ändern ohne Datenverlust) ---
-AUTH_SECRET=${auth_secret}
-EMAIL_ENCRYPT_SECRET=${email_encrypt_secret}
-EMAIL_ENCRYPT_SALT=${email_encrypt_salt}
-INTERNAL_API_KEY=${internal_api_key}
-API_KEY_SALT=${api_key_salt}
-CRON_SECRET=${cron_secret}
-
-# --- Self-Hosting: Premium-Checks aus ---
-NEXT_PUBLIC_BYPASS_PREMIUM_CHECKS=true
-
-# =============================================================================
-# HIER EINTRAGEN: OAuth-Provider
-# =============================================================================
-# Google (Gmail) — https://console.cloud.google.com/apis/credentials
-#   Redirect URI: ${base_url}/api/auth/callback/google
-GOOGLE_CLIENT_ID=your-google-client-id-set-in-env
-GOOGLE_CLIENT_SECRET=your-google-client-secret-set-in-env
-GOOGLE_PUBSUB_TOPIC_NAME=projects/placeholder/topics/inbox-zero
-GOOGLE_PUBSUB_VERIFICATION_TOKEN=${pubsub_token}
-
-# Microsoft (Outlook/365) — https://portal.azure.com → App registrations
-#   Redirect URI: ${base_url}/api/auth/callback/microsoft
-MICROSOFT_CLIENT_ID=
-MICROSOFT_CLIENT_SECRET=
-# Leer lassen für "common" (alle Tenants), oder Tenant-ID eintragen:
-MICROSOFT_TENANT_ID=
-
-# =============================================================================
-# HIER EINTRAGEN: KI-Provider (für die KI-Features zwingend nötig)
-# =============================================================================
-# Beispiel OpenRouter:
-#   LLM_API_KEY=sk-or-v1-...
-#   DEFAULT_LLMS=openrouter:anthropic/claude-sonnet-4.5
-# Beispiel OpenAI:
-#   LLM_API_KEY=sk-...
-#   DEFAULT_LLMS=openai:gpt-4o-mini
-# (DEFAULT_LLMS ist Pflicht und vorbelegt — bei anderem Provider oben anpassen)
-DEFAULT_LLMS=openrouter:anthropic/claude-sonnet-4.5
-LLM_API_KEY=
-
-# Optional: E-Mail-Code-Login ("Sign in with email") — KEIN Erst-Login!
-# Geht nur fuer bestehende Nutzer, die ihn in den Settings aktiviert haben,
-# und braucht einen eigenen Resend-Account zum Versenden der Codes:
-# RESEND_API_KEY=re_...
-
-# Optional: lokales Ollama (kein Cloud-Zwang)
-# DEFAULT_LLMS=ollama:qwen3:4b
-# OLLAMA_BASE_URL=http://<HOST-IP>:11434/api
-ENVEOF
-)"
-  write_in_ct "${ENV_FILE}" "${env_content}"
-  run_in_ct "chmod 600 ${ENV_FILE}"
-  ensure_env_defaults "${base_url}"
-  ok ".env erstellt"
+  write_env_file "${base_url}"
 
   write_compose_file
 
