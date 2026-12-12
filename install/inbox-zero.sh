@@ -38,7 +38,7 @@ set -euo pipefail
 
 # shellcheck disable=SC2034
 APP="inbox-zero"
-APP_VERSION="1.4.1"
+APP_VERSION="1.4.2"
 REPO_RAW_BASE="https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main"
 
 # Host-/Template-Architektur erkennen (amd64 ist Standard, arm64 zukunftssicher)
@@ -106,7 +106,13 @@ pct() {
 # Führt Befehl im CT aus, mit vollständiger Fehlerkette + Retry bei SIGHUP(129)
 run_in_ct() {
   local cmd="$*"
-  log "CT ${CT_ID}: ${cmd}"
+  # Mehrzeilige Befehle (z. B. Env-Reparatur) nur in der ersten Zeile loggen
+  local cmd_first="${cmd%%$'\n'*}"
+  if [[ "${cmd_first}" == "${cmd}" ]]; then
+    log "CT ${CT_ID}: ${cmd}"
+  else
+    log "CT ${CT_ID}: ${cmd_first} ... ($(printf '%s' "${cmd}" | awk 'END{print NR}') Zeilen)"
+  fi
   local rc=0 attempt=1
   while (( attempt <= 3 )); do
     rc=0
@@ -251,23 +257,23 @@ verify_ct_started() {
 }
 
 ct_ip() {
-  pct exec "${CT_ID}" -- hostname -I 2>/dev/null | awk '{print $1}'
+  pct exec "${CT_ID}" -- hostname -I 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {print $i; exit}}'
 }
 
 apt_update() {
   log "APT Update im CT..."
   # Sandbox-Benutzer _apt kann in LXC an Rechten scheitern -> Fallback
-  if ! pct exec "${CT_ID}" -- bash -c 'apt-get update -qq' >/dev/null 2>&1; then
+  if ! pct exec "${CT_ID}" -- bash -c 'LC_ALL=C apt-get update -qq' >/dev/null 2>&1; then
     warn "apt-get update fehlgeschlagen — Retry ohne APT-Sandbox"
     run_in_ct "printf 'APT::Sandbox::User \"root\";\n' > /etc/apt/apt.conf.d/99sandbox-root"
-    run_in_ct "apt-get update -qq"
+    run_in_ct "LC_ALL=C apt-get update -qq"
   fi
 }
 
 apt_install() {
   local pkgs="$*"
   log "Installiere Pakete: ${pkgs}"
-  run_in_ct "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ${pkgs}"
+  run_in_ct "LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ${pkgs}"
 }
 
 # ── Eingaben frühzeitig validieren (klare Fehler statt kryptischer pct-Meldungen) ──
@@ -648,6 +654,8 @@ MICROSOFT_CLIENT_ID=
 MICROSOFT_CLIENT_SECRET=
 # Leer lassen für "common" (alle Tenants), oder Tenant-ID eintragen:
 MICROSOFT_TENANT_ID=
+# Empfohlen: nur diese E-Mail darf sich als Erstnutzer registrieren/anmelden:
+# AUTH_ALLOWED_EMAILS=deine@gmail.com
 
 # =============================================================================
 # HIER EINTRAGEN: KI-Provider (für die KI-Features zwingend nötig)
@@ -919,6 +927,7 @@ main() {
   echo -e "  ${GREEN}Root-Passwort:${NC}  ${ct_password}"
   echo
   echo -e "${YELLOW}Hinweis: \"Sign in with email\" ist KEIN Erst-Login (nur Zusatz fuer Bestandskonto, braucht Resend) — nutze Google/Microsoft.${NC}"
+  echo -e "${YELLOW}Hinweis: DHCP-Reservierung für ${ip} im Router setzen — sonst ändert sich die IP und damit BASE_URL/OAuth."
   echo -e "${YELLOW}⚠  NÄCHSTE SCHRITTE (einmalig, sonst keine Anmeldung möglich):${NC}"
   echo
   echo "  1) Konfiguration öffnen:"

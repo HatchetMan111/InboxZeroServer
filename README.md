@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![ShellCheck](https://img.shields.io/badge/ShellCheck-passing-brightgreen)](https://www.shellcheck.net/)
 [![Harness](https://img.shields.io/badge/Harness-100%25_passing-brightgreen)](harness/run.sh)
-[![Version](https://img.shields.io/badge/Installer-v1.4.1-blue)](install/inbox-zero.sh)
+[![Version](https://img.shields.io/badge/Installer-v1.4.2-blue)](install/inbox-zero.sh)
 
 > **Community-Scripts-konformer Einzeiler-Installer** für [Inbox Zero](https://github.com/elie222/inbox-zero) (elie222/inbox-zero) als Docker-in-LXC auf Proxmox VE.
 
@@ -58,6 +58,12 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/InboxZero
 ## 📋 Nach der Installation (einmalig)
 
 Der Installer gibt am Ende die CT-IP aus (z. B. `10.120.1.42`). Dann:
+
+> 💡 **DHCP-Reservierung setzen:** Die CT-IP wird in `NEXT_PUBLIC_BASE_URL`
+> (und damit in den OAuth-Redirects) fest verdrahtet. Damit sich die IP
+> nicht ändert, im Router eine feste Reservierung für die MAC/IP des CT
+> eintragen. Ändert sich die IP trotzdem, heilt `UPDATE=1 CT_ID=<id>` die
+> BASE_URL automatisch auf die neue IP.
 
 ```bash
 # 1. OAuth- UND KI-Credentials eintragen (Google/Microsoft + LLM-Key)

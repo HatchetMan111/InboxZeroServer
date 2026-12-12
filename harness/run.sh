@@ -74,7 +74,7 @@ test_variables() {
   [[ "${out}" == *"PORT=80"* ]]                    && ok "PORT=80"                   || fail "PORT falsch"
   [[ "${out}" == *"APP_PORT=3000"* ]]              && ok "APP_PORT=3000"             || fail "APP_PORT falsch"
   [[ "${out}" == *"UPDATE=0"* ]]                   && ok "UPDATE=0"                  || fail "UPDATE falsch"
-  [[ "${out}" == *"APP_VERSION=1.4.1"* ]]          && ok "APP_VERSION=1.4.1"          || fail "APP_VERSION falsch"
+  [[ "${out}" == *"APP_VERSION=1.4.2"* ]]          && ok "APP_VERSION=1.4.2"          || fail "APP_VERSION falsch"
   [[ "${out}" == *"HOST_ARCH=amd64"* || "${out}" == *"HOST_ARCH=arm64"* ]] && ok "HOST_ARCH erkannt" || fail "HOST_ARCH fehlt"
   [[ "${out}" == *"HatchetMan111/InboxZeroServer"* ]] && ok "REPO_RAW_BASE korrekt"   || fail "REPO_RAW_BASE falsch"
 }
@@ -232,6 +232,14 @@ test_regression_bugs() {
   assert_has   "BUG18: install_docker() existiert"           'install_docker()'
   assert_has   "BUG18: Converge installiert Docker bei Bedarf" 'install_docker'
   assert_hasnt "BUG18: kein Docker-fehlt-Abbruch mehr"       'Docker fehlt in CT'
+
+  # BUG 19: Politur — Locale-Spam, Log-Spam, IPv6-/DHCP-Fallen
+  assert_has   "BUG19: apt mit LC_ALL=C"                     'LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get install'
+  assert_has   "BUG19: mehrzeilige CT-Befehle kompakt geloggt" 'Zeilen)'
+  assert_has   "BUG19: Intelligente Byte-/Zeilen-Kompaktierung vorhanden" 'cmd%%'
+  assert_has   "BUG19: ct_ip filtert IPv4"                   '0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+  assert_has   "BUG19: AUTH_ALLOWED_EMAILS-Hinweis im Template" 'AUTH_ALLOWED_EMAILS=deine@gmail.com'
+  assert_has   "BUG19: DHCP-Hinweis in Finalausgabe"          'DHCP-Reservierung für ${ip}'
 }
 
 test_ct_creation() {
