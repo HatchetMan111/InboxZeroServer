@@ -38,7 +38,7 @@ set -euo pipefail
 
 # shellcheck disable=SC2034
 APP="inbox-zero"
-APP_VERSION="1.4.2"
+APP_VERSION="1.4.3"
 REPO_RAW_BASE="https://raw.githubusercontent.com/HatchetMan111/InboxZeroServer/main"
 
 # Host-/Template-Architektur erkennen (amd64 ist Standard, arm64 zukunftssicher)
@@ -467,8 +467,12 @@ ensure_local_admin() {
     log "Lokaler Admin deaktiviert (LOCAL_ADMIN_AUTH=0)"
     return 0
   fi
+  # Rechte IMMER setzen (auch bei vorhandener Datei): nginx-Worker (www-data)
+  # muss die htpasswd lesen koennen — 600/root gibt sonst HTTP 500 (Live-Fund CT 113)!
+  local fix_perms="chgrp www-data /etc/nginx/.htpasswd-inbox-zero 2>/dev/null || true; chmod 640 /etc/nginx/.htpasswd-inbox-zero"
   if pct exec "${CT_ID}" -- test -f /etc/nginx/.htpasswd-inbox-zero >/dev/null 2>&1; then
-    ok "Lokaler Admin (Basic-Auth) bereits vorhanden — Zugangsdaten unveraendert"
+    run_in_ct "${fix_perms}"
+    ok "Lokaler Admin (Basic-Auth) bereits vorhanden — Zugangsdaten unveraendert, Rechte geprueft"
     return 0
   fi
   local admin_pw admin_hash creds_content
@@ -476,7 +480,7 @@ ensure_local_admin() {
   ADMIN_PASSWORD_SHOWN="${admin_pw}"
   admin_hash="$(openssl passwd -apr1 "${admin_pw}")"
   write_in_ct "/etc/nginx/.htpasswd-inbox-zero" "${ADMIN_EMAIL}:${admin_hash}"
-  run_in_ct "chmod 600 /etc/nginx/.htpasswd-inbox-zero"
+  run_in_ct "${fix_perms}"
   creds_content="Lokaler Admin fuer Inbox Zero (Browser-Login vor der Web-UI)
 Benutzer/E-Mail: ${ADMIN_EMAIL}
 Passwort: ${admin_pw}

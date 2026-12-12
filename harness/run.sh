@@ -74,7 +74,7 @@ test_variables() {
   [[ "${out}" == *"PORT=80"* ]]                    && ok "PORT=80"                   || fail "PORT falsch"
   [[ "${out}" == *"APP_PORT=3000"* ]]              && ok "APP_PORT=3000"             || fail "APP_PORT falsch"
   [[ "${out}" == *"UPDATE=0"* ]]                   && ok "UPDATE=0"                  || fail "UPDATE falsch"
-  [[ "${out}" == *"APP_VERSION=1.4.2"* ]]          && ok "APP_VERSION=1.4.2"          || fail "APP_VERSION falsch"
+  [[ "${out}" == *"APP_VERSION=1.4.3"* ]]          && ok "APP_VERSION=1.4.3"          || fail "APP_VERSION falsch"
   [[ "${out}" == *"HOST_ARCH=amd64"* || "${out}" == *"HOST_ARCH=arm64"* ]] && ok "HOST_ARCH erkannt" || fail "HOST_ARCH fehlt"
   [[ "${out}" == *"HatchetMan111/InboxZeroServer"* ]] && ok "REPO_RAW_BASE korrekt"   || fail "REPO_RAW_BASE falsch"
 }
@@ -240,6 +240,11 @@ test_regression_bugs() {
   assert_has   "BUG19: ct_ip filtert IPv4"                   '0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
   assert_has   "BUG19: AUTH_ALLOWED_EMAILS-Hinweis im Template" 'AUTH_ALLOWED_EMAILS=deine@gmail.com'
   assert_has   "BUG19: DHCP-Hinweis in Finalausgabe"          'DHCP-Reservierung für ${ip}'
+
+  # BUG 20: htpasswd 600/root -> nginx-Worker (www-data) kann nicht lesen -> HTTP 500
+  assert_has   "BUG20: htpasswd mit 640+www-data"            'chmod 640 /etc/nginx/.htpasswd-inbox-zero'
+  assert_has   "BUG20: chgrp www-data"                       'chgrp www-data /etc/nginx/.htpasswd-inbox-zero'
+  assert_hasnt "BUG20: kein chmod 600 auf htpasswd mehr"     'chmod 600 /etc/nginx/.htpasswd-inbox-zero'
 }
 
 test_ct_creation() {
